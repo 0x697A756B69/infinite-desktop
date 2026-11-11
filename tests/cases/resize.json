@@ -1,0 +1,170 @@
+[
+ {
+  "name": "resize_right",
+  "dir": "right",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 500,
+   "y": 300,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [],
+  "expected": [
+   {
+    "kind": "resize_by",
+    "dw": 90,
+    "dh": 0
+   }
+  ]
+ },
+ {
+  "name": "resize_left",
+  "dir": "left",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 500,
+   "y": 300,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [],
+  "expected": [
+   {
+    "kind": "resize_by",
+    "dw": -90,
+    "dh": 0
+   }
+  ]
+ },
+ {
+  "name": "resize_down",
+  "dir": "down",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 500,
+   "y": 300,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [],
+  "expected": [
+   {
+    "kind": "resize_by",
+    "dw": 0,
+    "dh": 90
+   }
+  ]
+ },
+ {
+  "name": "resize_up",
+  "dir": "up",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 500,
+   "y": 300,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [],
+  "expected": [
+   {
+    "kind": "resize_by",
+    "dw": 0,
+    "dh": -90
+   }
+  ]
+ },
+ {
+  "name": "resize_left_clamps_at_100",
+  "dir": "left",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 500,
+   "y": 300,
+   "w": 150,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [],
+  "expected": [
+   {
+    "kind": "resize_by",
+    "dw": -50,
+    "dh": 0
+   }
+  ]
+ },
+ {
+  "name": "resize_tiled_does_nothing",
+  "dir": "right",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 0,
+   "y": 0,
+   "w": 800,
+   "h": 600,
+   "floating": false,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [],
+  "expected": []
+ }
+]

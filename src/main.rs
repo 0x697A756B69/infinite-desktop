@@ -1,3 +1,6 @@
+#[allow(dead_code)] // until the subcommands are wired
+mod logic;
+
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: infinite-desktop daemon [speed]
@@ -9,9 +12,7 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let valid = match args.as_slice() {
         ["daemon"] | ["daemon", _] | ["toggle"] => true,
-        ["navigate" | "move" | "move-tiled" | "resize", dir] => {
-            matches!(*dir, "left" | "right" | "up" | "down")
-        }
+        ["navigate" | "move" | "move-tiled" | "resize", dir] => dir.parse::<logic::Dir>().is_ok(),
         _ => false,
     };
     if !valid {
