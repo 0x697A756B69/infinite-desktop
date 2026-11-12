@@ -191,9 +191,51 @@ def toggle_cases():
     ]
 
 
+def edge_push(w, m, mouse_dx, mouse_dy):
+    """Copied from monitor_window_drag in infinite_desktop_core.py."""
+    MARGIN = 10
+    touch_left = w["x"] <= m["x"] + MARGIN
+    touch_right = w["x"] + w["w"] >= m["x"] + m["w"] - MARGIN
+    touch_top = w["y"] <= m["y"] + MARGIN
+    touch_bottom = w["y"] + w["h"] >= m["y"] + m["h"] - MARGIN
+    pan_dx = 0
+    pan_dy = 0
+    if touch_right and mouse_dx > 0:
+        pan_dx = -mouse_dx
+    elif touch_left and mouse_dx < 0:
+        pan_dx = -mouse_dx
+    if touch_bottom and mouse_dy > 0:
+        pan_dy = -mouse_dy
+    elif touch_top and mouse_dy < 0:
+        pan_dy = -mouse_dy
+    return [int(pan_dx), int(pan_dy)]
+
+
+def daemon_cases():
+    def push(name, w, mouse):
+        return {"name": name, "window": w, "screen": SCREEN, "mouse": mouse,
+                "expected": edge_push(w, SCREEN, *mouse)}
+
+    def pan(name, acc):  # main loop of infinite_desktop_core.py
+        return {"name": name, "acc": acc, "expected": [int(round(a)) for a in acc]}
+    return {
+        "edge_push": [
+            push("not_touching", win("a", 500, 300, 800, 600), [30, -20]),
+            push("touching_right_moving_right", win("a", 1760, 300, 800, 600), [12, 5]),
+            push("touching_right_moving_left", win("a", 1760, 300, 800, 600), [-12, 5]),
+            push("corner_both_axes", win("a", 0, 0, 800, 600), [-7, -9]),
+            push("within_margin_counts", win("a", 1750, 850, 800, 580), [4, 6]),
+        ],
+        "pan_step": [
+            pan("pan_step_rounds_half_to_even", [0.5, 1.5]),
+            pan("pan_step_rounds_half_to_even_negative", [-2.5, 2.6]),
+        ],
+    }
+
+
 CASES.mkdir(exist_ok=True)
 move, move_tiled = move_cases()
 for name, cases in [("resize", resize_cases()), ("move", move), ("move_tiled", move_tiled),
                     ("navigate", navigate_cases()),
-                    ("toggle", toggle_cases())]:
+                    ("toggle", toggle_cases()), ("daemon", daemon_cases())]:
     (CASES / f"{name}.json").write_text(json.dumps(cases, indent=1) + "\n")

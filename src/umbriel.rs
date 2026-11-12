@@ -1,0 +1,319 @@
+use crate::logic::{Action, Screen, Window};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::env;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+
+pub struct Conn {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
+#[derive(Deserialize)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Deserialize)]
+struct Size {
+    width: i32,
+    height: i32,
+}
+
+#[derive(Deserialize, Default)]
+struct Area {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+#[derive(Deserialize)]
+struct Output {
+    focused: bool,
+    position: Point,
+    logical_size: Size,
+    usable_area: Area,
+}
+
+#[derive(Deserialize)]
+struct Workspace {
+    id: String,
+    focused: bool,
+}
+
+impl Conn {
+    pub fn open() -> io::Result<Conn> {
+        let path = match env::var("UMBRIEL_SOCKET") {
+            Ok(path) => path,
+            Err(_) => {
+                let var = |name| {
+                    env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")))
+                };
+                format!(
+                    "{}/umbriel-{}.sock",
+                    var("XDG_RUNTIME_DIR")?,
+                    var("WAYLAND_DISPLAY")?
+                )
+            }
+        };
+        let mut conn = Conn::from_stream(UnixStream::connect(&path)?)?;
+        // a subscribed connection stays open for several requests
+        writeln!(
+            conn.writer,
+            "{}",
+            json!({"cmd": "subscribe", "events": ["submap"]})
+        )?;
+        Ok(conn)
+    }
+
+    fn from_stream(stream: UnixStream) -> io::Result<Conn> {
+        Ok(Conn {
+            reader: BufReader::new(stream.try_clone()?),
+            writer: stream,
+        })
+    }
+
+    /// Next `ok` value, skipping events.
+    fn reply(&mut self) -> io::Result<Value> {
+        loop {
+            let mut line = String::new();
+            if self.reader.read_line(&mut line)? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "umbriel closed the connection",
+                ));
+            }
+            let mut reply: Value = serde_json::from_str(&line)?;
+            if let Some(err) = reply.get("err") {
+                return Err(io::Error::other(
+                    err.as_str().unwrap_or_default().to_string(),
+                ));
+            }
+            if let Some(ok) = reply.get_mut("ok") {
+                return Ok(ok.take());
+            }
+        }
+    }
+
+    fn query<T: DeserializeOwned>(&mut self, cmd: &str) -> io::Result<T> {
+        writeln!(self.writer, "{}", json!({ "cmd": cmd }))?;
+        Ok(serde_json::from_value(self.reply()?)?)
+    }
+
+    pub fn windows(&mut self) -> io::Result<Vec<Window>> {
+        self.query("windows")
+    }
+
+    pub fn focused_window(&mut self) -> io::Result<Option<Window>> {
+        self.query("focused-window")
+    }
+
+    pub fn active_workspace(&mut self) -> io::Result<String> {
+        let workspaces: Vec<Workspace> = self.query("workspaces")?;
+        workspaces
+            .into_iter()
+            .find(|w| w.focused)
+            .map(|w| w.id)
+            .ok_or_else(|| io::Error::other("no focused workspace"))
+    }
+
+    fn focused_output(&mut self) -> io::Result<Output> {
+        let outputs: Vec<Output> = self.query("outputs")?;
+        outputs
+            .into_iter()
+            .find(|o| o.focused)
+            .ok_or_else(|| io::Error::other("no focused output"))
+    }
+
+    pub fn screen(&mut self) -> io::Result<Screen> {
+        let o = self.focused_output()?;
+        Ok(Screen {
+            x: o.position.x,
+            y: o.position.y,
+            w: o.logical_size.width,
+            h: o.logical_size.height,
+        })
+    }
+
+    /// Sends every action at once, reads one reply per action, returns the first error.
+    pub fn send(&mut self, actions: &[Action]) -> io::Result<()> {
+        let needs_area = |a: &Action| matches!(a, Action::MoveTo { .. } | Action::ResizeBy { .. });
+        let area = if actions.iter().any(needs_area) {
+            self.focused_output()?.usable_area
+        } else {
+            Area::default() // unused by the other actions
+        };
+        let lines: String = actions
+            .iter()
+            .map(|a| to_json(a, &area).to_string() + "\n")
+            .collect();
+        self.writer.write_all(lines.as_bytes())?;
+        let mut first = Ok(());
+        for _ in actions {
+            let reply = self.reply();
+            if first.is_ok() {
+                first = reply.map(drop);
+            }
+        }
+        first
+    }
+}
+
+/// `window-move-to` anchors are relative to the usable area,
+/// and `window-modify-*` deltas are fractions of its size.
+fn to_json(action: &Action, area: &Area) -> Value {
+    let mut json = match action {
+        Action::MoveBy { window, dx, dy } => {
+            json!({"action": "window-move-by", "window": window, "dx": dx, "dy": dy})
+        }
+        Action::MoveTo { window, x, y } => {
+            json!({"action": "window-move-to", "window": window, "anchor": "top_left", "x": x - area.x, "y": y - area.y})
+        }
+        Action::ResizeBy { dw, dh: 0 } => {
+            json!({"action": "window-modify-width-right", "delta": f64::from(*dw) / f64::from(area.width)})
+        }
+        Action::ResizeBy { dh, .. } => {
+            json!({"action": "window-modify-height-down", "delta": f64::from(*dh) / f64::from(area.height)})
+        }
+        Action::Focus { window } => json!({"action": "window-focus", "window": window}),
+        Action::FocusDir { dir } => {
+            json!({ "action": format!("window-focus-{dir:?}").to_lowercase() })
+        }
+        Action::MoveTiled { dir } => {
+            json!({ "action": format!("window-move-{dir:?}").to_lowercase() })
+        }
+        Action::ToggleFloating { window } => {
+            json!({"action": "window-toggle-floating", "window": window})
+        }
+    };
+    json["cmd"] = "action".into();
+    json
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logic::Dir;
+    use serde_json::json;
+
+    fn pair(replies: &str) -> (Conn, UnixStream) {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(replies.as_bytes()).unwrap();
+        (Conn::from_stream(ours).unwrap(), theirs) // keep the peer open
+    }
+
+    #[test]
+    fn action_json_matches_umbriel() {
+        let id = || "a".to_string();
+        let cases = [
+            (
+                Action::MoveBy {
+                    window: id(),
+                    dx: -90,
+                    dy: 3,
+                },
+                json!({"cmd": "action", "action": "window-move-by", "window": "a", "dx": -90, "dy": 3}),
+            ),
+            (
+                Action::MoveTo {
+                    window: id(),
+                    x: 100,
+                    y: 50,
+                },
+                json!({"cmd": "action", "action": "window-move-to", "window": "a", "anchor": "top_left", "x": 90, "y": 23}),
+            ),
+            (
+                Action::ResizeBy { dw: -50, dh: 0 },
+                json!({"cmd": "action", "action": "window-modify-width-right", "delta": -0.05}),
+            ),
+            (
+                Action::ResizeBy { dw: 0, dh: 90 },
+                json!({"cmd": "action", "action": "window-modify-height-down", "delta": 0.1}),
+            ),
+            (
+                Action::Focus { window: id() },
+                json!({"cmd": "action", "action": "window-focus", "window": "a"}),
+            ),
+            (
+                Action::FocusDir { dir: Dir::Left },
+                json!({"cmd": "action", "action": "window-focus-left"}),
+            ),
+            (
+                Action::MoveTiled { dir: Dir::Down },
+                json!({"cmd": "action", "action": "window-move-down"}),
+            ),
+            (
+                Action::ToggleFloating { window: id() },
+                json!({"cmd": "action", "action": "window-toggle-floating", "window": "a"}),
+            ),
+        ];
+        for (action, expected) in cases {
+            let area = Area {
+                x: 10,
+                y: 27,
+                width: 1000,
+                height: 900,
+            };
+            assert_eq!(to_json(&action, &area), expected);
+        }
+    }
+
+    #[test]
+    fn send_reports_first_error_and_reads_all_replies() {
+        let (mut conn, _server) =
+            pair("{\"event\":\"submap\"}\n{\"err\":\"unknown window: a\"}\n{\"ok\":null}\n");
+        let actions = [
+            Action::Focus { window: "a".into() },
+            Action::FocusDir { dir: Dir::Up },
+        ];
+        assert_eq!(
+            conn.send(&actions).unwrap_err().to_string(),
+            "unknown window: a"
+        );
+        assert!(conn.reader.buffer().is_empty());
+        conn.reader.get_ref().set_nonblocking(true).unwrap();
+        assert_eq!(
+            conn.reader
+                .read_line(&mut String::new())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn state_parses_umbriel_json() {
+        let window = r#"{"active":true,"app_id":"vesktop","column":-1,"floating":true,"focused":true,"h":1401,"id":"60be","output":"DP-3","pid":1830,"title":"Discord","w":1270,"workspace":"DP-3:1","x":645,"y":20}"#;
+        let outputs = r#"{"ok":[{"focused":false,"position":{"x":2560,"y":0},"logical_size":{"height":1080,"width":1920},"usable_area":{"height":1080,"width":1920,"x":2560,"y":0}},{"focused":true,"name":"DP-3","position":{"x":0,"y":0},"logical_size":{"height":1440,"width":2560},"usable_area":{"height":1413,"width":2560,"x":0,"y":27}}]}"#;
+        let workspaces = r#"{"ok":[{"focused":false,"id":"DP-3:2"},{"active":true,"focused":true,"id":"DP-3:1","layout":"scrolling"}]}"#;
+        let (mut conn, _server) = pair(&format!("{{\"ok\":[{window}]}}\n{{\"ok\":{window}}}\n{{\"ok\":null}}\n{outputs}\n{workspaces}\n"));
+        let expected = Window {
+            id: "60be".into(),
+            x: 645,
+            y: 20,
+            w: 1270,
+            h: 1401,
+            floating: true,
+            workspace: "DP-3:1".into(),
+            app_id: "vesktop".into(),
+            title: "Discord".into(),
+        };
+        assert_eq!(conn.windows().unwrap(), vec![expected.clone()]);
+        assert_eq!(conn.focused_window().unwrap(), Some(expected));
+        assert_eq!(conn.focused_window().unwrap(), None);
+        assert_eq!(
+            conn.screen().unwrap(),
+            Screen {
+                x: 0,
+                y: 0,
+                w: 2560,
+                h: 1440
+            }
+        );
+        assert_eq!(conn.active_workspace().unwrap(), "DP-3:1");
+    }
+}

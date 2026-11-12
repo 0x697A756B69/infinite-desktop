@@ -6,6 +6,7 @@ const STEP: i32 = 90;
 const MIN_SIZE: i32 = 100;
 const NEAR_CENTER: i32 = 100;
 const PROTECTED_PENALTY: f64 = 1000.0;
+const EDGE_MARGIN: i32 = 10;
 const PROTECTED_APPS: [&str; 10] = [
     "brave-browser",
     "chromium",
@@ -98,7 +99,8 @@ pub fn resize(active: &Window, dir: Dir) -> Option<Action> {
         Dir::Down => (0, STEP),
         Dir::Up => (0, MIN_SIZE.max(active.h - STEP) - active.h),
     };
-    Some(Action::ResizeBy { dw, dh })
+    // umbriel rejects a zero delta; the Python resized to the same size
+    (dw != 0 || dh != 0).then_some(Action::ResizeBy { dw, dh })
 }
 
 pub fn move_window(active: &Window, windows: &[Window], screen: Screen, dir: Dir) -> Vec<Action> {
@@ -262,6 +264,30 @@ pub fn load_saved(text: Option<&str>) -> Saved {
         .unwrap_or_default()
 }
 
+/// How far to shift the other windows while `dragged` is pushed against a screen edge.
+#[allow(dead_code)] // until the daemon
+pub fn edge_push(dragged: &Window, screen: Screen, mdx: i32, mdy: i32) -> (i32, i32) {
+    let push = |start: i32, size: i32, screen_start: i32, screen_size: i32, m: i32| {
+        let low = start <= screen_start + EDGE_MARGIN;
+        let high = start + size >= screen_start + screen_size - EDGE_MARGIN;
+        if (high && m > 0) || (low && m < 0) {
+            -m
+        } else {
+            0
+        }
+    };
+    (
+        push(dragged.x, dragged.w, screen.x, screen.w, mdx),
+        push(dragged.y, dragged.h, screen.y, screen.h, mdy),
+    )
+}
+
+/// Rounds like Python's `round`: halves go to the even neighbour.
+#[allow(dead_code)] // until the daemon
+pub fn pan_step((x, y): (f64, f64)) -> (i32, i32) {
+    (x.round_ties_even() as i32, y.round_ties_even() as i32)
+}
+
 fn center(w: &Window) -> (i32, i32) {
     (w.x + w.w / 2, w.y + w.h / 2)
 }
@@ -317,6 +343,13 @@ mod tests {
     }
 
     #[test]
+    fn resize_at_minimum_sends_nothing() {
+        let w: Window = serde_json::from_str(r#"{"id":"a","x":0,"y":0,"w":100,"h":100,"floating":true,"workspace":"1","app_id":"","title":""}"#).unwrap();
+        assert_eq!(resize(&w, Dir::Left), None);
+        assert_eq!(resize(&w, Dir::Up), None);
+    }
+
+    #[test]
     fn move_matches_python() {
         for c in cases("move") {
             let got = move_window(
@@ -356,6 +389,41 @@ mod tests {
             let got = toggle(&mut c.saved_before, "DP-3:1", &c.windows);
             assert_eq!(got, c.expected, "{}", c.name);
             assert_eq!(c.saved_before, c.saved_after, "{}", c.name);
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct DaemonCases {
+        edge_push: Vec<EdgeCase>,
+        pan_step: Vec<PanCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct EdgeCase {
+        name: String,
+        window: Window,
+        screen: Screen,
+        mouse: (i32, i32),
+        expected: (i32, i32),
+    }
+
+    #[derive(Deserialize)]
+    struct PanCase {
+        name: String,
+        acc: (f64, f64),
+        expected: (i32, i32),
+    }
+
+    #[test]
+    fn daemon_matches_python() {
+        let path = format!("{}/tests/cases/daemon.json", env!("CARGO_MANIFEST_DIR"));
+        let d: DaemonCases = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for c in d.edge_push {
+            let got = edge_push(&c.window, c.screen, c.mouse.0, c.mouse.1);
+            assert_eq!(got, c.expected, "{}", c.name);
+        }
+        for c in d.pan_step {
+            assert_eq!(pan_step(c.acc), c.expected, "{}", c.name);
         }
     }
 

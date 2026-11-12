@@ -1,0 +1,168 @@
+{
+ "edge_push": [
+  {
+   "name": "not_touching",
+   "window": {
+    "id": "a",
+    "x": 500,
+    "y": 300,
+    "w": 800,
+    "h": 600,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   "screen": {
+    "x": 0,
+    "y": 0,
+    "w": 2560,
+    "h": 1440
+   },
+   "mouse": [
+    30,
+    -20
+   ],
+   "expected": [
+    0,
+    0
+   ]
+  },
+  {
+   "name": "touching_right_moving_right",
+   "window": {
+    "id": "a",
+    "x": 1760,
+    "y": 300,
+    "w": 800,
+    "h": 600,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   "screen": {
+    "x": 0,
+    "y": 0,
+    "w": 2560,
+    "h": 1440
+   },
+   "mouse": [
+    12,
+    5
+   ],
+   "expected": [
+    -12,
+    0
+   ]
+  },
+  {
+   "name": "touching_right_moving_left",
+   "window": {
+    "id": "a",
+    "x": 1760,
+    "y": 300,
+    "w": 800,
+    "h": 600,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   "screen": {
+    "x": 0,
+    "y": 0,
+    "w": 2560,
+    "h": 1440
+   },
+   "mouse": [
+    -12,
+    5
+   ],
+   "expected": [
+    0,
+    0
+   ]
+  },
+  {
+   "name": "corner_both_axes",
+   "window": {
+    "id": "a",
+    "x": 0,
+    "y": 0,
+    "w": 800,
+    "h": 600,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   "screen": {
+    "x": 0,
+    "y": 0,
+    "w": 2560,
+    "h": 1440
+   },
+   "mouse": [
+    -7,
+    -9
+   ],
+   "expected": [
+    7,
+    9
+   ]
+  },
+  {
+   "name": "within_margin_counts",
+   "window": {
+    "id": "a",
+    "x": 1750,
+    "y": 850,
+    "w": 800,
+    "h": 580,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   "screen": {
+    "x": 0,
+    "y": 0,
+    "w": 2560,
+    "h": 1440
+   },
+   "mouse": [
+    4,
+    6
+   ],
+   "expected": [
+    -4,
+    -6
+   ]
+  }
+ ],
+ "pan_step": [
+  {
+   "name": "pan_step_rounds_half_to_even",
+   "acc": [
+    0.5,
+    1.5
+   ],
+   "expected": [
+    0,
+    2
+   ]
+  },
+  {
+   "name": "pan_step_rounds_half_to_even_negative",
+   "acc": [
+    -2.5,
+    2.6
+   ],
+   "expected": [
+    -2,
+    3
+   ]
+  }
+ ]
+}

@@ -1,5 +1,6 @@
-#[allow(dead_code)] // until the subcommands are wired
+mod commands;
 mod logic;
+mod umbriel;
 
 use std::process::ExitCode;
 
@@ -10,15 +11,25 @@ const USAGE: &str = "usage: infinite-desktop daemon [speed]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let valid = match args.as_slice() {
-        ["daemon"] | ["daemon", _] | ["toggle"] => true,
-        ["navigate" | "move" | "move-tiled" | "resize", dir] => dir.parse::<logic::Dir>().is_ok(),
-        _ => false,
+    let result = match args.as_slice() {
+        ["daemon"] | ["daemon", _] => Err(std::io::Error::other("not implemented yet")),
+        ["toggle"] => commands::toggle(),
+        [cmd @ ("navigate" | "move" | "move-tiled" | "resize"), dir] => match dir.parse() {
+            Ok(dir) => commands::with_dir(cmd, dir),
+            Err(()) => return usage(),
+        },
+        _ => return usage(),
     };
-    if !valid {
-        eprintln!("{USAGE}");
-        return ExitCode::FAILURE;
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("infinite-desktop: {e}");
+            ExitCode::FAILURE
+        }
     }
-    eprintln!("not implemented yet");
+}
+
+fn usage() -> ExitCode {
+    eprintln!("{USAGE}");
     ExitCode::FAILURE
 }
