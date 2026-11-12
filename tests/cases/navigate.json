@@ -1,0 +1,604 @@
+[
+ {
+  "name": "no_floating_focuses_direction",
+  "dir": "left",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 880,
+   "y": 420,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [
+   {
+    "id": "t",
+    "x": 0,
+    "y": 0,
+    "w": 1280,
+    "h": 1440,
+    "floating": false,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   }
+  ],
+  "expected": [
+   {
+    "kind": "focus_dir",
+    "dir": "left"
+   }
+  ]
+ },
+ {
+  "name": "single_floating_does_nothing",
+  "dir": "left",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 880,
+   "y": 420,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [
+   {
+    "id": "a",
+    "x": 880,
+    "y": 420,
+    "w": 800,
+    "h": 600,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   {
+    "id": "t",
+    "x": 0,
+    "y": 0,
+    "w": 1280,
+    "h": 1440,
+    "floating": false,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   }
+  ],
+  "expected": []
+ },
+ {
+  "name": "nothing_near_center_pans_to_closest",
+  "dir": "up",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 880,
+   "y": 420,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [
+   {
+    "id": "b",
+    "x": 0,
+    "y": 0,
+    "w": 400,
+    "h": 300,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   {
+    "id": "c",
+    "x": 1900,
+    "y": 1000,
+    "w": 400,
+    "h": 300,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   {
+    "id": "t",
+    "x": 0,
+    "y": 0,
+    "w": 1280,
+    "h": 1440,
+    "floating": false,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   }
+  ],
+  "expected": [
+   {
+    "kind": "move_by",
+    "window": "b",
+    "dx": -820,
+    "dy": -430
+   },
+   {
+    "kind": "move_by",
+    "window": "c",
+    "dx": -820,
+    "dy": -430
+   },
+   {
+    "kind": "focus",
+    "window": "c"
+   }
+  ]
+ },
+ {
+  "name": "closest_penalizes_protected",
+  "dir": "up",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 880,
+   "y": 420,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [
+   {
+    "id": "f",
+    "x": 1200,
+    "y": 900,
+    "w": 400,
+    "h": 300,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "Firefox",
+    "title": ""
+   },
+   {
+    "id": "b",
+    "x": 0,
+    "y": 0,
+    "w": 400,
+    "h": 300,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   }
+  ],
+  "expected": [
+   {
+    "kind": "move_by",
+    "window": "f",
+    "dx": 1080,
+    "dy": 570
+   },
+   {
+    "kind": "move_by",
+    "window": "b",
+    "dx": 1080,
+    "dy": 570
+   },
+   {
+    "kind": "focus",
+    "window": "b"
+   }
+  ]
+ },
+ {
+  "name": "aligned_right_wins_over_closer_unaligned",
+  "dir": "right",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 880,
+   "y": 420,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [
+   {
+    "id": "a",
+    "x": 880,
+    "y": 420,
+    "w": 800,
+    "h": 600,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   {
+    "id": "b",
+    "x": 1500,
+    "y": 0,
+    "w": 300,
+    "h": 200,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   {
+    "id": "c",
+    "x": 2200,
+    "y": 600,
+    "w": 400,
+    "h": 300,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   }
+  ],
+  "expected": [
+   {
+    "kind": "move_by",
+    "window": "a",
+    "dx": -1120,
+    "dy": -30
+   },
+   {
+    "kind": "move_by",
+    "window": "b",
+    "dx": -1120,
+    "dy": -30
+   },
+   {
+    "kind": "move_by",
+    "window": "c",
+    "dx": -1120,
+    "dy": -30
+   },
+   {
+    "kind": "focus",
+    "window": "c"
+   }
+  ]
+ },
+ {
+  "name": "same_direction_fallback",
+  "dir": "right",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 880,
+   "y": 420,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [
+   {
+    "id": "a",
+    "x": 880,
+    "y": 420,
+    "w": 800,
+    "h": 600,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   {
+    "id": "b",
+    "x": 1500,
+    "y": 0,
+    "w": 300,
+    "h": 200,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   {
+    "id": "c",
+    "x": 2200,
+    "y": 1200,
+    "w": 400,
+    "h": 200,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   }
+  ],
+  "expected": [
+   {
+    "kind": "move_by",
+    "window": "a",
+    "dx": -370,
+    "dy": 620
+   },
+   {
+    "kind": "move_by",
+    "window": "b",
+    "dx": -370,
+    "dy": 620
+   },
+   {
+    "kind": "move_by",
+    "window": "c",
+    "dx": -370,
+    "dy": 620
+   },
+   {
+    "kind": "focus",
+    "window": "b"
+   }
+  ]
+ },
+ {
+  "name": "wrap_to_opposite_side",
+  "dir": "right",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 880,
+   "y": 420,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [
+   {
+    "id": "a",
+    "x": 880,
+    "y": 420,
+    "w": 800,
+    "h": 600,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   {
+    "id": "b",
+    "x": 0,
+    "y": 500,
+    "w": 300,
+    "h": 200,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   {
+    "id": "c",
+    "x": 300,
+    "y": 1200,
+    "w": 400,
+    "h": 200,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   }
+  ],
+  "expected": [
+   {
+    "kind": "move_by",
+    "window": "a",
+    "dx": 780,
+    "dy": -580
+   },
+   {
+    "kind": "move_by",
+    "window": "b",
+    "dx": 780,
+    "dy": -580
+   },
+   {
+    "kind": "move_by",
+    "window": "c",
+    "dx": 780,
+    "dy": -580
+   },
+   {
+    "kind": "focus",
+    "window": "c"
+   }
+  ]
+ },
+ {
+  "name": "protected_target_not_focused",
+  "dir": "left",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 880,
+   "y": 420,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [
+   {
+    "id": "a",
+    "x": 880,
+    "y": 420,
+    "w": 800,
+    "h": 600,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   {
+    "id": "f",
+    "x": 0,
+    "y": 500,
+    "w": 400,
+    "h": 300,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "brave-browser",
+    "title": ""
+   }
+  ],
+  "expected": [
+   {
+    "kind": "move_by",
+    "window": "a",
+    "dx": 1080,
+    "dy": 70
+   },
+   {
+    "kind": "move_by",
+    "window": "f",
+    "dx": 1080,
+    "dy": 70
+   }
+  ]
+ },
+ {
+  "name": "navigate_tie_keeps_first",
+  "dir": "down",
+  "screen": {
+   "x": 0,
+   "y": 0,
+   "w": 2560,
+   "h": 1440
+  },
+  "active": {
+   "id": "a",
+   "x": 880,
+   "y": 420,
+   "w": 800,
+   "h": 600,
+   "floating": true,
+   "workspace": "DP-3:1",
+   "app_id": "kitty",
+   "title": ""
+  },
+  "windows": [
+   {
+    "id": "a",
+    "x": 880,
+    "y": 420,
+    "w": 800,
+    "h": 600,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   {
+    "id": "b",
+    "x": 1000,
+    "y": 1100,
+    "w": 200,
+    "h": 200,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   },
+   {
+    "id": "c",
+    "x": 1400,
+    "y": 1100,
+    "w": 200,
+    "h": 200,
+    "floating": true,
+    "workspace": "DP-3:1",
+    "app_id": "kitty",
+    "title": ""
+   }
+  ],
+  "expected": [
+   {
+    "kind": "move_by",
+    "window": "a",
+    "dx": 180,
+    "dy": -480
+   },
+   {
+    "kind": "move_by",
+    "window": "b",
+    "dx": 180,
+    "dy": -480
+   },
+   {
+    "kind": "move_by",
+    "window": "c",
+    "dx": 180,
+    "dy": -480
+   },
+   {
+    "kind": "focus",
+    "window": "b"
+   }
+  ]
+ }
+]
