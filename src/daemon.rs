@@ -2,7 +2,7 @@ use crate::input::{self, Kind, BTN_LEFT, EV_KEY, EV_REL, REL_X, REL_Y};
 use crate::input::{
     KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA,
 };
-use crate::logic::{self, Action, Window};
+use crate::logic::{self, Action};
 use crate::umbriel::Conn;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -81,8 +81,6 @@ fn gesture(
         Some(c) => c,
         None => conn.insert(Conn::open()?),
     };
-    let mut floating = floating(c)?;
-    let screen = c.screen()?;
     let inverted = fs::read_to_string(INVERT_FILE).is_ok_and(|s| s.trim() == "inverse");
     let sign = if inverted { -1.0 } else { 1.0 };
     let (mut pan, mut raw) = ([0.0; 2], [0; 2]);
@@ -107,7 +105,7 @@ fn gesture(
         let actions = if mods.pan() {
             dragged = None;
             let (dx, dy) = logic::pan_step((pan[0], pan[1]));
-            shift(&floating, None, dx, dy)
+            shift(c, None, dx, dy)?
         } else if raw == [0, 0] {
             Vec::new() // dragging, but the mouse did not move
         } else {
@@ -117,8 +115,8 @@ fn gesture(
             }
             match focused {
                 Some(w) if Some(&w.id) == dragged.as_ref() => {
-                    let (dx, dy) = logic::edge_push(&w, screen, raw[0], raw[1]);
-                    shift(&floating, Some(&w.id), dx, dy)
+                    let (dx, dy) = logic::edge_push(&w, c.screen()?, raw[0], raw[1]);
+                    shift(c, Some(&w.id), dx, dy)?
                 }
                 _ => {
                     dragged = None; // focus moved: the next frame drags the new window
@@ -127,34 +125,27 @@ fn gesture(
             }
         };
         (pan, raw) = ([0.0; 2], [0; 2]);
-        if logged(c.send(&actions))?.is_none() {
-            floating = self::floating(c)?; // a window may have closed
-        }
+        logged(c.send(&actions))?;
     }
     Ok(())
 }
 
-/// Floating windows of the active workspace.
-fn floating(c: &mut Conn) -> io::Result<Vec<Window>> {
-    let workspace = c.active_workspace()?;
-    let mut windows = c.windows()?;
-    windows.retain(|w| w.floating && w.workspace == workspace);
-    Ok(windows)
-}
-
-fn shift(floating: &[Window], except: Option<&String>, dx: i32, dy: i32) -> Vec<Action> {
+/// Moves the floating windows of the active workspace, read afresh like the Python.
+fn shift(c: &mut Conn, except: Option<&String>, dx: i32, dy: i32) -> io::Result<Vec<Action>> {
     if (dx, dy) == (0, 0) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    floating
-        .iter()
-        .filter(|w| Some(&w.id) != except)
+    let workspace = c.active_workspace()?;
+    let windows = c.windows()?;
+    Ok(windows
+        .into_iter()
+        .filter(|w| w.floating && w.workspace == workspace && Some(&w.id) != except)
         .map(|w| Action::MoveBy {
-            window: w.id.clone(),
+            window: w.id,
             dx,
             dy,
         })
-        .collect()
+        .collect())
 }
 
 /// Umbriel refusing a request (closed window…) is logged and gives `None`;
