@@ -7,15 +7,13 @@ use crate::umbriel::Conn;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(16);
-const WARMUP: Duration = Duration::from_secs(20);
-const WARMUP_SCAN: Duration = Duration::from_millis(500);
-const SCAN: Duration = Duration::from_secs(3);
+const SETTLE: Duration = Duration::from_millis(200); // udev sets mode, group, ACL in steps
 const INVERT_FILE: &str = "/tmp/infinite-desktop-state";
 
 type Event = (Kind, u16, u16, i32);
@@ -54,7 +52,8 @@ impl Mods {
 
 pub fn run(speed: f64) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || scanner(tx));
+    let watch = input::watch(Path::new("/dev/input"))?;
+    thread::spawn(move || scanner(watch, tx));
     let mut mods = Mods::default();
     let mut conn = None;
     for (kind, ty, code, value) in rx.iter() {
@@ -160,9 +159,9 @@ fn logged<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-/// Starts a reader per new device, or per device whose reader has stopped.
-fn scanner(tx: Sender<Event>) {
-    let start = Instant::now();
+/// Starts a reader per new device, or per device whose reader has stopped,
+/// then sleeps until /dev/input changes.
+fn scanner(mut watch: File, tx: Sender<Event>) {
     let mut readers: HashMap<PathBuf, JoinHandle<()>> = HashMap::new();
     let mut failed = HashSet::new(); // open errors already logged
     loop {
@@ -186,8 +185,11 @@ fn scanner(tx: Sender<Event>) {
                 }
             }
         }
-        let warm = start.elapsed() < WARMUP;
-        thread::sleep(if warm { WARMUP_SCAN } else { SCAN });
+        if let Err(e) = watch.read(&mut [0; 4096]) {
+            eprintln!("infinite-desktop: /dev/input: {e}");
+            return;
+        }
+        thread::sleep(SETTLE);
     }
 }
 

@@ -1,5 +1,9 @@
-use std::fs;
-use std::path::PathBuf;
+use std::ffi::{c_char, CString};
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::FromRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;
@@ -65,6 +69,32 @@ pub fn scan() -> Vec<(PathBuf, Kind)> {
     found
 }
 
+extern "C" {
+    fn inotify_init1(flags: i32) -> i32;
+    fn inotify_add_watch(fd: i32, path: *const c_char, mask: u32) -> i32;
+}
+
+/// Readable each time a node of `dir` changes attributes (udev has set it up)
+/// or disappears.
+pub fn watch(dir: &Path) -> io::Result<File> {
+    const IN_ATTRIB: u32 = 0x4;
+    const IN_DELETE: u32 = 0x200;
+    const IN_CLOEXEC: i32 = 0o2000000;
+    let path = CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: plain syscalls; the fd is checked, then owned by the File.
+    unsafe {
+        let fd = inotify_init1(IN_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = File::from_raw_fd(fd);
+        if inotify_add_watch(fd, path.as_ptr(), IN_ATTRIB | IN_DELETE) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+}
+
 // struct input_event on x86_64: 16 bytes of timeval, then type, code, value.
 pub fn parse_event(buf: &[u8; 24]) -> (u16, u16, i32) {
     (
@@ -77,6 +107,8 @@ pub fn parse_event(buf: &[u8; 24]) -> (u16, u16, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn classify_real_keyboard() {
@@ -93,6 +125,18 @@ mod tests {
     fn classify_consumer_control_is_none() {
         let key = "733eff 0 0 483ffff17aff32d bfd4444600000000 1 130c730b17c000 267bfad9415fed 9e168000004400 10000002";
         assert_eq!(classify(key, "1040"), None);
+    }
+
+    #[test]
+    fn watch_wakes_on_chmod() {
+        let dir = std::env::temp_dir().join(format!("infinite-desktop-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let node = dir.join("event0");
+        fs::write(&node, "").unwrap();
+        let mut watch = watch(&dir).unwrap();
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(watch.read(&mut [0; 4096]).unwrap() > 0);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
