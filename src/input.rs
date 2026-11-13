@@ -1,0 +1,106 @@
+use std::fs;
+use std::path::PathBuf;
+
+pub const EV_KEY: u16 = 1;
+pub const EV_REL: u16 = 2;
+pub const REL_X: u16 = 0;
+pub const REL_Y: u16 = 1;
+const KEY_A: u16 = 30;
+const KEY_Z: u16 = 44;
+const KEY_LEFTSHIFT: u16 = 42;
+pub const KEY_LEFTMETA: u16 = 125;
+pub const KEY_RIGHTMETA: u16 = 126;
+pub const KEY_LEFTALT: u16 = 56;
+pub const KEY_RIGHTALT: u16 = 100;
+pub const KEY_LEFTCTRL: u16 = 29;
+pub const KEY_RIGHTCTRL: u16 = 97;
+pub const BTN_LEFT: u16 = 272;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Keyboard,
+    Mouse,
+}
+
+pub fn classify(key_caps: &str, rel_caps: &str) -> Option<Kind> {
+    let key = |code| has(key_caps, code);
+    if has(rel_caps, REL_X) && has(rel_caps, REL_Y) && key(BTN_LEFT) {
+        Some(Kind::Mouse)
+    } else if key(KEY_A)
+        && key(KEY_Z)
+        && key(KEY_LEFTSHIFT)
+        && (key(KEY_LEFTMETA) || key(KEY_RIGHTMETA))
+    {
+        Some(Kind::Keyboard)
+    } else {
+        None
+    }
+}
+
+// Bitmap from /sys: hex 64-bit words, most significant first.
+fn has(caps: &str, bit: u16) -> bool {
+    caps.split_whitespace()
+        .rev()
+        .nth(bit as usize / 64)
+        .and_then(|w| u64::from_str_radix(w, 16).ok())
+        .is_some_and(|w| w >> (bit % 64) & 1 == 1)
+}
+
+pub fn scan() -> Vec<(PathBuf, Kind)> {
+    let Ok(dir) = fs::read_dir("/sys/class/input") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|n| n.starts_with("event")) else {
+            continue;
+        };
+        let caps = entry.path().join("device/capabilities");
+        let read = |f| fs::read_to_string(caps.join(f)).unwrap_or_default();
+        if let Some(kind) = classify(&read("key"), &read("rel")) {
+            found.push((PathBuf::from("/dev/input").join(name), kind));
+        }
+    }
+    found
+}
+
+// struct input_event on x86_64: 16 bytes of timeval, then type, code, value.
+pub fn parse_event(buf: &[u8; 24]) -> (u16, u16, i32) {
+    (
+        u16::from_ne_bytes([buf[16], buf[17]]),
+        u16::from_ne_bytes([buf[18], buf[19]]),
+        i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_real_keyboard() {
+        let key = "1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe";
+        assert_eq!(classify(key, "0"), Some(Kind::Keyboard));
+    }
+
+    #[test]
+    fn classify_real_mouse() {
+        assert_eq!(classify("1f0000 0 0 0 0", "1943"), Some(Kind::Mouse));
+    }
+
+    #[test]
+    fn classify_consumer_control_is_none() {
+        let key = "733eff 0 0 483ffff17aff32d bfd4444600000000 1 130c730b17c000 267bfad9415fed 9e168000004400 10000002";
+        assert_eq!(classify(key, "1040"), None);
+    }
+
+    #[test]
+    fn parse_event_reads_type_code_value() {
+        let mut buf = [0u8; 24];
+        buf[16..18].copy_from_slice(&1u16.to_ne_bytes());
+        buf[18..20].copy_from_slice(&125u16.to_ne_bytes());
+        buf[20..24].copy_from_slice(&1i32.to_ne_bytes());
+        assert_eq!(parse_event(&buf), (1, 125, 1));
+    }
+}

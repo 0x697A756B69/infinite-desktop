@@ -265,7 +265,6 @@ pub fn load_saved(text: Option<&str>) -> Saved {
 }
 
 /// How far to shift the other windows while `dragged` is pushed against a screen edge.
-#[allow(dead_code)] // until the daemon
 pub fn edge_push(dragged: &Window, screen: Screen, mdx: i32, mdy: i32) -> (i32, i32) {
     let push = |start: i32, size: i32, screen_start: i32, screen_size: i32, m: i32| {
         let low = start <= screen_start + EDGE_MARGIN;
@@ -283,7 +282,6 @@ pub fn edge_push(dragged: &Window, screen: Screen, mdx: i32, mdy: i32) -> (i32, 
 }
 
 /// Rounds like Python's `round`: halves go to the even neighbour.
-#[allow(dead_code)] // until the daemon
 pub fn pan_step((x, y): (f64, f64)) -> (i32, i32) {
     (x.round_ties_even() as i32, y.round_ties_even() as i32)
 }

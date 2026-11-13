@@ -1,4 +1,6 @@
 mod commands;
+mod daemon;
+mod input;
 mod logic;
 mod umbriel;
 
@@ -12,7 +14,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
-        ["daemon"] | ["daemon", _] => Err(std::io::Error::other("not implemented yet")),
+        ["daemon"] => daemon::run(1.0),
+        ["daemon", speed] => match speed.parse() {
+            Ok(speed) => daemon::run(speed),
+            Err(_) => return usage(),
+        },
         ["toggle"] => commands::toggle(),
         [cmd @ ("navigate" | "move" | "move-tiled" | "resize"), dir] => match dir.parse() {
             Ok(dir) => commands::with_dir(cmd, dir),
