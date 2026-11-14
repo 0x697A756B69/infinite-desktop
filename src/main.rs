@@ -1,4 +1,5 @@
 mod commands;
+mod config;
 mod daemon;
 mod input;
 mod logic;
@@ -14,14 +15,14 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
-        ["daemon"] => daemon::run(1.0),
+        ["daemon"] => config::load().and_then(|c| daemon::run(c.speed)),
         ["daemon", speed] => match speed.parse() {
             Ok(speed) => daemon::run(speed),
             Err(_) => return usage(),
         },
         ["toggle"] => commands::toggle(),
         [cmd @ ("navigate" | "move" | "move-tiled" | "resize"), dir] => match dir.parse() {
-            Ok(dir) => commands::with_dir(cmd, dir),
+            Ok(dir) => config::load().and_then(|c| commands::with_dir(cmd, dir, c.step)),
             Err(()) => return usage(),
         },
         _ => return usage(),

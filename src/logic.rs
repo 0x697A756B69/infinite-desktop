@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-const STEP: i32 = 90;
+#[cfg(test)]
+const STEP: i32 = 90; // the step the Python cases were captured with
 const MIN_SIZE: i32 = 100;
 const NEAR_CENTER: i32 = 100;
 const PROTECTED_PENALTY: f64 = 1000.0;
@@ -89,21 +90,27 @@ pub enum Action {
     ToggleFloating { window: String },
 }
 
-pub fn resize(active: &Window, dir: Dir) -> Option<Action> {
+pub fn resize(active: &Window, dir: Dir, step: i32) -> Option<Action> {
     if !active.floating {
         return None;
     }
     let (dw, dh) = match dir {
-        Dir::Right => (STEP, 0),
-        Dir::Left => (MIN_SIZE.max(active.w - STEP) - active.w, 0),
-        Dir::Down => (0, STEP),
-        Dir::Up => (0, MIN_SIZE.max(active.h - STEP) - active.h),
+        Dir::Right => (step, 0),
+        Dir::Left => (MIN_SIZE.max(active.w - step) - active.w, 0),
+        Dir::Down => (0, step),
+        Dir::Up => (0, MIN_SIZE.max(active.h - step) - active.h),
     };
     // umbriel rejects a zero delta; the Python resized to the same size
     (dw != 0 || dh != 0).then_some(Action::ResizeBy { dw, dh })
 }
 
-pub fn move_window(active: &Window, windows: &[Window], screen: Screen, dir: Dir) -> Vec<Action> {
+pub fn move_window(
+    active: &Window,
+    windows: &[Window],
+    screen: Screen,
+    dir: Dir,
+    step: i32,
+) -> Vec<Action> {
     if !active.floating {
         return vec![];
     }
@@ -114,21 +121,27 @@ pub fn move_window(active: &Window, windows: &[Window], screen: Screen, dir: Dir
         Dir::Down => ((0, 1), screen.y + screen.h - active.y - active.h),
     };
     // room is not clamped: a window already past the edge comes back on screen
-    let step = STEP.min(room);
+    let moved = step.min(room);
     let mut actions = Vec::new();
-    if step != 0 {
-        actions.push(move_by(active, dx * step, dy * step));
+    if moved != 0 {
+        actions.push(move_by(active, dx * moved, dy * moved));
     }
-    if step != STEP {
+    if moved != step {
         let others = windows.iter().filter(|w| w.floating && w.id != active.id);
-        actions.extend(others.map(|w| move_by(w, -dx * STEP, -dy * STEP)));
+        actions.extend(others.map(|w| move_by(w, -dx * step, -dy * step)));
     }
     actions
 }
 
-pub fn move_tiled(active: &Window, windows: &[Window], screen: Screen, dir: Dir) -> Vec<Action> {
+pub fn move_tiled(
+    active: &Window,
+    windows: &[Window],
+    screen: Screen,
+    dir: Dir,
+    step: i32,
+) -> Vec<Action> {
     if active.floating {
-        move_window(active, windows, screen, dir)
+        move_window(active, windows, screen, dir, step)
     } else {
         vec![Action::MoveTiled { dir }]
     }
@@ -335,7 +348,7 @@ mod tests {
     #[test]
     fn resize_matches_python() {
         for c in cases("resize") {
-            let got = Vec::from_iter(resize(c.active.as_ref().unwrap(), c.dir.unwrap()));
+            let got = Vec::from_iter(resize(c.active.as_ref().unwrap(), c.dir.unwrap(), STEP));
             assert_eq!(got, c.expected, "{}", c.name);
         }
     }
@@ -343,8 +356,27 @@ mod tests {
     #[test]
     fn resize_at_minimum_sends_nothing() {
         let w: Window = serde_json::from_str(r#"{"id":"a","x":0,"y":0,"w":100,"h":100,"floating":true,"workspace":"1","app_id":"","title":""}"#).unwrap();
-        assert_eq!(resize(&w, Dir::Left), None);
-        assert_eq!(resize(&w, Dir::Up), None);
+        assert_eq!(resize(&w, Dir::Left, STEP), None);
+        assert_eq!(resize(&w, Dir::Up, STEP), None);
+    }
+
+    #[test]
+    fn step_comes_from_the_caller() {
+        let w: Window = serde_json::from_str(r#"{"id":"a","x":500,"y":0,"w":300,"h":300,"floating":true,"workspace":"1","app_id":"","title":""}"#).unwrap();
+        assert_eq!(
+            resize(&w, Dir::Right, 50),
+            Some(Action::ResizeBy { dw: 50, dh: 0 })
+        );
+        let screen = Screen {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        };
+        assert_eq!(
+            move_window(&w, &[], screen, Dir::Left, 50),
+            vec![move_by(&w, -50, 0)]
+        );
     }
 
     #[test]
@@ -355,6 +387,7 @@ mod tests {
                 &c.windows,
                 c.screen,
                 c.dir.unwrap(),
+                STEP,
             );
             assert_eq!(got, c.expected, "{}", c.name);
         }
@@ -368,6 +401,7 @@ mod tests {
                 &c.windows,
                 c.screen,
                 c.dir.unwrap(),
+                STEP,
             );
             assert_eq!(got, c.expected, "{}", c.name);
         }

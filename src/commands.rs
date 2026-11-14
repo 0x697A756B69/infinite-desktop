@@ -7,11 +7,11 @@ const LOCK_FILE: &str = "floating_tile_toggle.lock"; // in $XDG_RUNTIME_DIR
 const STATE_FILE: &str = "floating_tile_state.json";
 
 /// `navigate`, `move`, `move-tiled` or `resize`.
-pub fn with_dir(cmd: &str, dir: Dir) -> io::Result<()> {
+pub fn with_dir(cmd: &str, dir: Dir, step: i32) -> io::Result<()> {
     let mut conn = Conn::open()?;
     let focused = conn.focused_window()?;
     if cmd == "resize" {
-        let action = focused.and_then(|w| logic::resize(&w, dir));
+        let action = focused.and_then(|w| logic::resize(&w, dir, step));
         return conn.send(Vec::from_iter(action).as_slice());
     }
     let workspace = conn.active_workspace()?;
@@ -21,8 +21,8 @@ pub fn with_dir(cmd: &str, dir: Dir) -> io::Result<()> {
     let actions = match (cmd, focused) {
         ("navigate", focused) => logic::navigate(&windows, focused.as_ref(), screen, dir),
         (_, None) => return Ok(()),
-        ("move", Some(active)) => logic::move_window(&active, &windows, screen, dir),
-        (_, Some(active)) => logic::move_tiled(&active, &windows, screen, dir),
+        ("move", Some(active)) => logic::move_window(&active, &windows, screen, dir, step),
+        (_, Some(active)) => logic::move_tiled(&active, &windows, screen, dir, step),
     };
     conn.send(&actions)
 }
