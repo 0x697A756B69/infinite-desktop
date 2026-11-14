@@ -14,6 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(16);
+const MAX_FRAME: Duration = Duration::from_millis(50); // a stall must not jump
 const SETTLE: Duration = Duration::from_millis(200); // udev sets mode, group, ACL in steps
 const INVERT_FILE: &str = "infinite-desktop-state"; // in $XDG_RUNTIME_DIR
 
@@ -73,8 +74,9 @@ pub fn run(speed: f64) -> io::Result<()> {
     Err(io::Error::other("input scanner stopped"))
 }
 
-/// Runs one frame every 16 ms until Super+Alt and Super+click are both released,
-/// on a fresh connection: one kept across gestures dies when Umbriel restarts.
+/// Runs frames until Super+Alt and Super+click are released and the pan has
+/// glided to a stop, on a fresh connection: one kept across gestures dies when
+/// Umbriel restarts.
 fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io::Result<()> {
     let c = &mut Conn::open()?;
     let inverted = runtime_path(INVERT_FILE)
@@ -83,9 +85,10 @@ fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io
     let sign = if inverted { -1.0 } else { 1.0 };
     let (mut pan, mut raw) = ([0.0; 2], [0; 2]);
     let mut dragged = None;
-    let mut next = Instant::now() + FRAME;
+    let mut camera = logic::Camera::default();
+    let (mut last, mut next) = (Instant::now(), Instant::now() + FRAME);
     let mut grabbed = false;
-    while mods.active() {
+    while mods.active() || camera.moving() {
         // a button already down when the pan starts would never come up for Umbriel
         let want = mods.pan() && (grabbed || !mods.btn);
         if want != grabbed {
@@ -107,9 +110,13 @@ fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io
             Err(RecvTimeoutError::Timeout) => next = Instant::now() + FRAME,
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        let actions = if mods.pan() {
+        let dt = (Instant::now() - last).min(MAX_FRAME);
+        last = Instant::now();
+        let actions = if mods.pan() || camera.moving() {
             dragged = None;
-            let (dx, dy) = logic::pan_step((pan[0], pan[1]));
+            // the motion of the frame where the keys went up still counts
+            let input = (mods.pan() || pan != [0.0; 2]).then_some(pan);
+            let (dx, dy) = camera.step(input, dt.as_secs_f64());
             shift(c, None, dx, dy)?
         } else if raw == [0, 0] {
             Vec::new() // dragging, but the mouse did not move

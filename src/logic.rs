@@ -294,9 +294,53 @@ pub fn edge_push(dragged: &Window, screen: Screen, mdx: i32, mdy: i32) -> (i32, 
     )
 }
 
-/// Rounds like Python's `round`: halves go to the even neighbour.
-pub fn pan_step((x, y): (f64, f64)) -> (i32, i32) {
-    (x.round_ties_even() as i32, y.round_ties_even() as i32)
+/// Seconds for the canvas to cover 63 % of the way to where the mouse took it.
+const FOLLOW: f64 = 0.035;
+/// Averaging window of the mouse speed that the glide inherits.
+const VELOCITY: f64 = 0.040;
+/// After release, the glide speed drops by e every this many seconds.
+const GLIDE: f64 = 0.180;
+/// Glide speed in px/s under which the canvas stops.
+const STOP_SPEED: f64 = 25.0;
+
+/// Pans like a game camera: the canvas eases toward where the mouse took it
+/// and, once released, glides on at the speed it had, slowing down.
+#[derive(Default)]
+pub struct Camera {
+    target: [f64; 2],
+    pos: [f64; 2],
+    sent: [f64; 2], // whole pixels already moved
+    vel: [f64; 2],  // px/s
+}
+
+impl Camera {
+    /// One frame of `dt` seconds: `input` is the mouse motion since the last
+    /// frame, `None` once released. Returns the whole pixels to move by.
+    pub fn step(&mut self, input: Option<[f64; 2]>, dt: f64) -> (i32, i32) {
+        for i in 0..2 {
+            if let Some(input) = input {
+                self.target[i] += input[i];
+                self.vel[i] += (input[i] / dt - self.vel[i]) * (1.0 - (-dt / VELOCITY).exp());
+            } else {
+                self.target[i] += self.vel[i] * dt;
+                self.vel[i] *= (-dt / GLIDE).exp();
+            }
+            self.pos[i] += (self.target[i] - self.pos[i]) * (1.0 - (-dt / FOLLOW).exp());
+        }
+        let gap = (self.target[0] - self.pos[0]).hypot(self.target[1] - self.pos[1]);
+        if input.is_none() && self.vel[0].hypot(self.vel[1]) < STOP_SPEED && gap < 0.5 {
+            (self.pos, self.vel) = (self.target, [0.0; 2]);
+        }
+        let want = self.pos.map(f64::round);
+        let moved = (want[0] - self.sent[0], want[1] - self.sent[1]);
+        self.sent = want;
+        (moved.0 as i32, moved.1 as i32)
+    }
+
+    /// Still gliding or catching up after release.
+    pub fn moving(&self) -> bool {
+        self.vel != [0.0; 2] || self.pos != self.target
+    }
 }
 
 fn center(w: &Window) -> (i32, i32) {
@@ -427,7 +471,6 @@ mod tests {
     #[derive(Deserialize)]
     struct DaemonCases {
         edge_push: Vec<EdgeCase>,
-        pan_step: Vec<PanCase>,
     }
 
     #[derive(Deserialize)]
@@ -439,13 +482,6 @@ mod tests {
         expected: (i32, i32),
     }
 
-    #[derive(Deserialize)]
-    struct PanCase {
-        name: String,
-        acc: (f64, f64),
-        expected: (i32, i32),
-    }
-
     #[test]
     fn daemon_matches_python() {
         let path = format!("{}/tests/cases/daemon.json", env!("CARGO_MANIFEST_DIR"));
@@ -454,9 +490,48 @@ mod tests {
             let got = edge_push(&c.window, c.screen, c.mouse.0, c.mouse.1);
             assert_eq!(got, c.expected, "{}", c.name);
         }
-        for c in d.pan_step {
-            assert_eq!(pan_step(c.acc), c.expected, "{}", c.name);
+    }
+
+    const DT: f64 = 0.016;
+
+    /// Runs frames without new input until the camera stops (or 5 s), adding up the moves.
+    fn settle(cam: &mut Camera, held: bool, mut total: (i32, i32)) -> (i32, i32) {
+        for _ in 0..300 {
+            let (dx, dy) = cam.step(held.then_some([0.0; 2]), DT);
+            total = (total.0 + dx, total.1 + dy);
         }
+        total
+    }
+
+    #[test]
+    fn camera_held_eases_to_the_mouse() {
+        let mut cam = Camera::default();
+        let first = cam.step(Some([100.0, -40.0]), DT);
+        assert!(first.0 > 0 && first.0 < 100, "trails the mouse: {first:?}");
+        assert_eq!(settle(&mut cam, true, first), (100, -40));
+    }
+
+    #[test]
+    fn camera_glides_after_release_then_stops() {
+        let mut cam = Camera::default();
+        let mut total = (0, 0);
+        for _ in 0..10 {
+            let (dx, dy) = cam.step(Some([20.0, 0.0]), DT);
+            total = (total.0 + dx, total.1 + dy);
+        }
+        let total = settle(&mut cam, false, total);
+        let mouse = 10 * 20;
+        assert!(total.0 > mouse + 100, "glides on past the mouse: {total:?}");
+        assert_eq!(total.1, 0);
+        assert!(!cam.moving());
+    }
+
+    #[test]
+    fn camera_without_motion_stays_put() {
+        let mut cam = Camera::default();
+        assert_eq!(cam.step(Some([0.0; 2]), DT), (0, 0));
+        assert_eq!(cam.step(None, DT), (0, 0));
+        assert!(!cam.moving());
     }
 
     #[test]

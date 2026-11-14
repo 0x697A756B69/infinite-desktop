@@ -2,7 +2,7 @@
 """Regenerate tests/cases/*.json by running the reference Python scripts
 against a fake hyprctl and recording what they dispatch.
 
-The daemon logic (edge push, pan rounding) is copied from
+The daemon logic (edge push) is copied from
 infinite_desktop_core.py instead, since that file starts its loop on import.
 """
 import importlib
@@ -216,8 +216,6 @@ def daemon_cases():
         return {"name": name, "window": w, "screen": SCREEN, "mouse": mouse,
                 "expected": edge_push(w, SCREEN, *mouse)}
 
-    def pan(name, acc):  # main loop of infinite_desktop_core.py
-        return {"name": name, "acc": acc, "expected": [int(round(a)) for a in acc]}
     return {
         "edge_push": [
             push("not_touching", win("a", 500, 300, 800, 600), [30, -20]),
@@ -225,10 +223,6 @@ def daemon_cases():
             push("touching_right_moving_left", win("a", 1760, 300, 800, 600), [-12, 5]),
             push("corner_both_axes", win("a", 0, 0, 800, 600), [-7, -9]),
             push("within_margin_counts", win("a", 1750, 850, 800, 580), [4, 6]),
-        ],
-        "pan_step": [
-            pan("pan_step_rounds_half_to_even", [0.5, 1.5]),
-            pan("pan_step_rounds_half_to_even_negative", [-2.5, 2.6]),
         ],
     }
 
