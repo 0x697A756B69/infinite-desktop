@@ -5,6 +5,14 @@ use serde_json::{json, Value};
 use std::env;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+
+/// `name` in $XDG_RUNTIME_DIR, private to the user and cleared at logout.
+pub fn runtime_path(name: &str) -> io::Result<PathBuf> {
+    let dir = env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))?;
+    Ok(PathBuf::from(dir).join(name))
+}
 
 pub struct Conn {
     reader: BufReader<UnixStream>,
@@ -47,17 +55,12 @@ struct Workspace {
 
 impl Conn {
     pub fn open() -> io::Result<Conn> {
-        let path = match env::var("UMBRIEL_SOCKET") {
-            Ok(path) => path,
-            Err(_) => {
-                let var = |name| {
-                    env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")))
-                };
-                format!(
-                    "{}/umbriel-{}.sock",
-                    var("XDG_RUNTIME_DIR")?,
-                    var("WAYLAND_DISPLAY")?
-                )
+        let path = match env::var_os("UMBRIEL_SOCKET") {
+            Some(path) => PathBuf::from(path),
+            None => {
+                let display = env::var("WAYLAND_DISPLAY")
+                    .map_err(|_| io::Error::other("WAYLAND_DISPLAY is not set"))?;
+                runtime_path(&format!("umbriel-{display}.sock"))?
             }
         };
         let mut conn = Conn::from_stream(UnixStream::connect(&path)?)?;
@@ -204,6 +207,20 @@ mod tests {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         theirs.write_all(replies.as_bytes()).unwrap();
         (Conn::from_stream(ours).unwrap(), theirs) // keep the peer open
+    }
+
+    #[test]
+    fn runtime_path_joins_xdg_runtime_dir() {
+        let dir = env::var_os("XDG_RUNTIME_DIR");
+        env::set_var("XDG_RUNTIME_DIR", "/run/user/1000");
+        let path = runtime_path("x.json").unwrap();
+        env::remove_var("XDG_RUNTIME_DIR");
+        let unset = runtime_path("x.json");
+        if let Some(dir) = dir {
+            env::set_var("XDG_RUNTIME_DIR", dir);
+        }
+        assert_eq!(path, std::path::Path::new("/run/user/1000/x.json"));
+        assert!(unset.is_err());
     }
 
     #[test]

@@ -1,10 +1,10 @@
 use crate::logic::{self, Dir};
-use crate::umbriel::Conn;
+use crate::umbriel::{runtime_path, Conn};
 use std::fs::{self, File, TryLockError};
 use std::io;
 
-const LOCK_FILE: &str = "/tmp/floating_tile_toggle.lock";
-const STATE_FILE: &str = "/tmp/floating_tile_state.json";
+const LOCK_FILE: &str = "floating_tile_toggle.lock"; // in $XDG_RUNTIME_DIR
+const STATE_FILE: &str = "floating_tile_state.json";
 
 /// `navigate`, `move`, `move-tiled` or `resize`.
 pub fn with_dir(cmd: &str, dir: Dir) -> io::Result<()> {
@@ -28,7 +28,7 @@ pub fn with_dir(cmd: &str, dir: Dir) -> io::Result<()> {
 }
 
 pub fn toggle() -> io::Result<()> {
-    let lock = File::create(LOCK_FILE)?;
+    let lock = File::create(runtime_path(LOCK_FILE)?)?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -40,11 +40,12 @@ pub fn toggle() -> io::Result<()> {
     let mut conn = Conn::open()?;
     let workspace = conn.active_workspace()?;
     let windows = conn.windows()?;
-    let mut saved = logic::load_saved(fs::read_to_string(STATE_FILE).ok().as_deref());
+    let state = runtime_path(STATE_FILE)?;
+    let mut saved = logic::load_saved(fs::read_to_string(&state).ok().as_deref());
     let before = saved.clone();
     let actions = logic::toggle(&mut saved, &workspace, &windows);
     if saved != before {
-        fs::write(STATE_FILE, serde_json::to_string_pretty(&saved)?)?;
+        fs::write(&state, serde_json::to_string_pretty(&saved)?)?;
     }
     conn.send(&actions)
 }

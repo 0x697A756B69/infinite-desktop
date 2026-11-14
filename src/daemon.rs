@@ -3,7 +3,7 @@ use crate::input::{
     KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA,
 };
 use crate::logic::{self, Action};
-use crate::umbriel::Conn;
+use crate::umbriel::{runtime_path, Conn};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(16);
 const SETTLE: Duration = Duration::from_millis(200); // udev sets mode, group, ACL in steps
-const INVERT_FILE: &str = "/tmp/infinite-desktop-state";
+const INVERT_FILE: &str = "infinite-desktop-state"; // in $XDG_RUNTIME_DIR
 
 type Event = (Kind, u16, u16, i32);
 
@@ -71,7 +71,9 @@ pub fn run(speed: f64) -> io::Result<()> {
 /// on a fresh connection: one kept across gestures dies when Umbriel restarts.
 fn gesture(rx: &Receiver<Event>, mods: &mut Mods, speed: f64) -> io::Result<()> {
     let c = &mut Conn::open()?;
-    let inverted = fs::read_to_string(INVERT_FILE).is_ok_and(|s| s.trim() == "inverse");
+    let inverted = runtime_path(INVERT_FILE)
+        .and_then(fs::read_to_string)
+        .is_ok_and(|s| s.trim() == "inverse");
     let sign = if inverted { -1.0 } else { 1.0 };
     let (mut pan, mut raw) = ([0.0; 2], [0; 2]);
     let mut dragged = None;
