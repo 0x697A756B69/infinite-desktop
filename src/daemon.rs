@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,8 @@ const SETTLE: Duration = Duration::from_millis(200); // udev sets mode, group, A
 const INVERT_FILE: &str = "infinite-desktop-state"; // in $XDG_RUNTIME_DIR
 
 type Event = (Kind, u16, u16, i32);
+/// A copy of each open mouse, to grab it during a pan.
+type Mice = Arc<Mutex<HashMap<PathBuf, File>>>;
 
 #[derive(Default)]
 struct Mods {
@@ -53,15 +56,18 @@ impl Mods {
 pub fn run(speed: f64) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     let watch = input::watch(Path::new("/dev/input"))?;
-    thread::spawn(move || scanner(watch, tx));
+    let mice = Mice::default();
+    let copies = mice.clone();
+    thread::spawn(move || scanner(watch, tx, copies));
     let mut mods = Mods::default();
     for (kind, ty, code, value) in rx.iter() {
         let idle = !mods.active();
         mods.apply(kind, ty, code, value);
         if idle && mods.active() {
-            if let Err(e) = gesture(&rx, &mut mods, speed) {
+            if let Err(e) = gesture(&rx, &mut mods, &mice, speed) {
                 eprintln!("infinite-desktop: {e}");
             }
+            grab(&mice, false); // even when the gesture failed mid-pan
         }
     }
     Err(io::Error::other("input scanner stopped"))
@@ -69,7 +75,7 @@ pub fn run(speed: f64) -> io::Result<()> {
 
 /// Runs one frame every 16 ms until Super+Alt and Super+click are both released,
 /// on a fresh connection: one kept across gestures dies when Umbriel restarts.
-fn gesture(rx: &Receiver<Event>, mods: &mut Mods, speed: f64) -> io::Result<()> {
+fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io::Result<()> {
     let c = &mut Conn::open()?;
     let inverted = runtime_path(INVERT_FILE)
         .and_then(fs::read_to_string)
@@ -78,7 +84,14 @@ fn gesture(rx: &Receiver<Event>, mods: &mut Mods, speed: f64) -> io::Result<()> 
     let (mut pan, mut raw) = ([0.0; 2], [0; 2]);
     let mut dragged = None;
     let mut next = Instant::now() + FRAME;
+    let mut grabbed = false;
     while mods.active() {
+        // a button already down when the pan starts would never come up for Umbriel
+        let want = mods.pan() && (grabbed || !mods.btn);
+        if want != grabbed {
+            grabbed = want;
+            grab(mice, want);
+        }
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok((kind, ty, code, value)) => {
                 mods.apply(kind, ty, code, value);
@@ -140,6 +153,17 @@ fn shift(c: &mut Conn, except: Option<&String>, dx: i32, dy: i32) -> io::Result<
         .collect())
 }
 
+/// Takes the mice away from Umbriel, or gives them back. The kernel gives them
+/// back by itself if the daemon dies.
+fn grab(mice: &Mice, on: bool) {
+    for (path, mouse) in mice.lock().unwrap().iter() {
+        match input::grab(mouse, on) {
+            Err(e) if on => eprintln!("infinite-desktop: {}: {e}", path.display()),
+            _ => {} // giving back a mouse that was not taken fails harmlessly
+        }
+    }
+}
+
 /// Umbriel refusing a request (closed window…) is logged and gives `None`;
 /// a broken connection ends the gesture.
 fn logged<T>(result: io::Result<T>) -> io::Result<Option<T>> {
@@ -154,13 +178,16 @@ fn logged<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 
 /// Starts a reader per new device, or per device whose reader has stopped,
 /// then sleeps until /dev/input changes.
-fn scanner(mut watch: File, tx: Sender<Event>) {
+fn scanner(mut watch: File, tx: Sender<Event>, mice: Mice) {
     let mut readers: HashMap<PathBuf, JoinHandle<()>> = HashMap::new();
     let mut failed = HashSet::new(); // open errors already logged
     loop {
         let found = input::scan();
         readers.retain(|path, _| found.iter().any(|(p, _)| p == path));
         failed.retain(|path| found.iter().any(|(p, _)| p == path));
+        mice.lock()
+            .unwrap()
+            .retain(|path, _| found.iter().any(|(p, _)| p == path));
         for (path, kind) in found {
             if readers.get(&path).is_some_and(|t| !t.is_finished()) {
                 continue;
@@ -168,6 +195,9 @@ fn scanner(mut watch: File, tx: Sender<Event>) {
             match File::open(&path) {
                 Ok(file) => {
                     eprintln!("{}: {}", format!("{kind:?}").to_lowercase(), path.display());
+                    if let (Kind::Mouse, Ok(copy)) = (kind, file.try_clone()) {
+                        mice.lock().unwrap().insert(path.clone(), copy);
+                    }
                     let tx = tx.clone();
                     readers.insert(path, thread::spawn(move || read(file, kind, tx)));
                 }

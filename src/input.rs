@@ -1,7 +1,7 @@
-use std::ffi::{c_char, CString};
+use std::ffi::{c_char, c_ulong, CString};
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +72,7 @@ pub fn scan() -> Vec<(PathBuf, Kind)> {
 extern "C" {
     fn inotify_init1(flags: i32) -> i32;
     fn inotify_add_watch(fd: i32, path: *const c_char, mask: u32) -> i32;
+    fn ioctl(fd: i32, request: c_ulong, ...) -> i32;
 }
 
 /// Readable each time a node of `dir` changes attributes (udev has set it up)
@@ -93,6 +94,16 @@ pub fn watch(dir: &Path) -> io::Result<File> {
         }
         Ok(file)
     }
+}
+
+/// While grabbed, only this process reads the device: Umbriel sees none of its events.
+pub fn grab(device: &File, on: bool) -> io::Result<()> {
+    const EVIOCGRAB: c_ulong = 0x4004_4590;
+    // SAFETY: the fd stays open as long as `device`; EVIOCGRAB takes an int.
+    if unsafe { ioctl(device.as_raw_fd(), EVIOCGRAB, i32::from(on)) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 // struct input_event on x86_64: 16 bytes of timeval, then type, code, value.
