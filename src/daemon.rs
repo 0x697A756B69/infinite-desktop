@@ -55,31 +55,22 @@ pub fn run(speed: f64) -> io::Result<()> {
     let watch = input::watch(Path::new("/dev/input"))?;
     thread::spawn(move || scanner(watch, tx));
     let mut mods = Mods::default();
-    let mut conn = None;
     for (kind, ty, code, value) in rx.iter() {
         let idle = !mods.active();
         mods.apply(kind, ty, code, value);
         if idle && mods.active() {
-            if let Err(e) = gesture(&rx, &mut mods, &mut conn, speed) {
+            if let Err(e) = gesture(&rx, &mut mods, speed) {
                 eprintln!("infinite-desktop: {e}");
-                conn = None;
             }
         }
     }
     Err(io::Error::other("input scanner stopped"))
 }
 
-/// Runs one frame every 16 ms until Super+Alt and Super+click are both released.
-fn gesture(
-    rx: &Receiver<Event>,
-    mods: &mut Mods,
-    conn: &mut Option<Conn>,
-    speed: f64,
-) -> io::Result<()> {
-    let c = match conn {
-        Some(c) => c,
-        None => conn.insert(Conn::open()?),
-    };
+/// Runs one frame every 16 ms until Super+Alt and Super+click are both released,
+/// on a fresh connection: one kept across gestures dies when Umbriel restarts.
+fn gesture(rx: &Receiver<Event>, mods: &mut Mods, speed: f64) -> io::Result<()> {
+    let c = &mut Conn::open()?;
     let inverted = fs::read_to_string(INVERT_FILE).is_ok_and(|s| s.trim() == "inverse");
     let sign = if inverted { -1.0 } else { 1.0 };
     let (mut pan, mut raw) = ([0.0; 2], [0; 2]);
