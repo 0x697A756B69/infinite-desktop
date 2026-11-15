@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const FRAME: Duration = Duration::from_millis(16);
+/// Dragging only pushes the canvas at screen edges: no need for every screen frame.
+const DRAG_FRAME: Duration = Duration::from_millis(16);
 const MAX_FRAME: Duration = Duration::from_millis(50); // a stall must not jump
 const SETTLE: Duration = Duration::from_millis(200); // udev sets mode, group, ACL in steps
 const INVERT_FILE: &str = "infinite-desktop-state"; // in $XDG_RUNTIME_DIR
@@ -57,6 +58,7 @@ impl Mods {
 pub fn run(speed: f64) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     let watch = input::watch(Path::new("/dev/input"))?;
+    restore_animation(); // in case the daemon died mid-pan
     let mice = Mice::default();
     let copies = mice.clone();
     thread::spawn(move || scanner(watch, tx, copies));
@@ -67,6 +69,7 @@ pub fn run(speed: f64) -> io::Result<()> {
         if idle && mods.active() {
             if let Err(e) = gesture(&rx, &mut mods, &mice, speed) {
                 eprintln!("infinite-desktop: {e}");
+                restore_animation();
             }
             grab(&mice, false); // even when the gesture failed mid-pan
         }
@@ -86,7 +89,9 @@ fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io
     let (mut pan, mut raw) = ([0.0; 2], [0; 2]);
     let mut dragged = None;
     let mut camera = logic::Camera::default();
-    let (mut last, mut next) = (Instant::now(), Instant::now() + FRAME);
+    let mut still = false; // Umbriel move animation turned off
+    let frame = c.frame()?;
+    let (mut last, mut next) = (Instant::now(), Instant::now() + frame);
     let mut grabbed = false;
     while mods.active() || camera.moving() {
         // a button already down when the pan starts would never come up for Umbriel
@@ -107,13 +112,25 @@ fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io
                 }
                 continue;
             }
-            Err(RecvTimeoutError::Timeout) => next = Instant::now() + FRAME,
+            // a fixed schedule, without catching up after a stall
+            Err(RecvTimeoutError::Timeout) => {
+                let period = if mods.pan() || camera.moving() {
+                    frame
+                } else {
+                    DRAG_FRAME
+                };
+                next = (next + period).max(Instant::now());
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
         let dt = (Instant::now() - last).min(MAX_FRAME);
         last = Instant::now();
         let actions = if mods.pan() || camera.moving() {
             dragged = None;
+            if !still {
+                c.animate_moves(false)?;
+                still = true;
+            }
             // the motion of the frame where the keys went up still counts
             let input = (mods.pan() || pan != [0.0; 2]).then_some(pan);
             let (dx, dy) = camera.step(input, dt.as_secs_f64());
@@ -139,6 +156,9 @@ fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io
         (pan, raw) = ([0.0; 2], [0; 2]);
         logged(c.send(&actions))?;
     }
+    if still {
+        c.animate_moves(true)?;
+    }
     Ok(())
 }
 
@@ -158,6 +178,12 @@ fn shift(c: &mut Conn, except: Option<&String>, dx: i32, dy: i32) -> io::Result<
             dy,
         })
         .collect())
+}
+
+/// Gives Umbriel its move animation back after a gesture that failed mid-pan.
+/// Usually there is nothing to give back, and Umbriel says so: not an error.
+fn restore_animation() {
+    let _ = Conn::open().and_then(|mut c| c.animate_moves(true));
 }
 
 /// Takes the mice away from Umbriel, or gives them back. The kernel gives them

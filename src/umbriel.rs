@@ -6,6 +6,7 @@ use std::env;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// `name` in $XDG_RUNTIME_DIR, private to the user and cleared at logout.
 pub fn runtime_path(name: &str) -> io::Result<PathBuf> {
@@ -45,6 +46,14 @@ struct Output {
     position: Point,
     logical_size: Size,
     usable_area: Area,
+    #[serde(default)]
+    modes: Vec<Mode>,
+}
+
+#[derive(Deserialize)]
+struct Mode {
+    current: bool,
+    refresh_mhz: u32,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +141,16 @@ impl Conn {
             .ok_or_else(|| io::Error::other("no focused output"))
     }
 
+    /// Time between two frames of the focused screen, 60 Hz if unknown.
+    pub fn frame(&mut self) -> io::Result<Duration> {
+        let output = self.focused_output()?;
+        let current = output.modes.iter().find(|m| m.current);
+        let mhz = current
+            .map_or(60_000, |m| m.refresh_mhz)
+            .clamp(30_000, 500_000);
+        Ok(Duration::from_secs_f64(1000.0 / f64::from(mhz)))
+    }
+
     pub fn screen(&mut self) -> io::Result<Screen> {
         let o = self.focused_output()?;
         Ok(Screen {
@@ -140,6 +159,19 @@ impl Conn {
             w: o.logical_size.width,
             h: o.logical_size.height,
         })
+    }
+
+    /// Turns Umbriel's own move animation off (it lags behind a pan) or back to
+    /// what the user's config says.
+    pub fn animate_moves(&mut self, on: bool) -> io::Result<()> {
+        const KEY: &str = "animation.windows_move.enabled";
+        let request = if on {
+            json!({"cmd": "config-unset", "args": [KEY]})
+        } else {
+            json!({"cmd": "config-set", "args": [KEY, "false"]})
+        };
+        writeln!(self.writer, "{request}")?;
+        self.reply().map(drop)
     }
 
     /// Sends every action at once, reads one reply per action, returns the first error.
@@ -277,6 +309,33 @@ mod tests {
             };
             assert_eq!(to_json(&action, &area), expected);
         }
+    }
+
+    #[test]
+    fn frame_follows_the_screen_refresh() {
+        let output = r#""focused":true,"position":{"x":0,"y":0},"logical_size":{"height":1440,"width":2560},"usable_area":{"height":1413,"width":2560,"x":0,"y":27}"#;
+        let modes = r#""modes":[{"current":false,"refresh_mhz":59951},{"current":true,"refresh_mhz":279961}]"#;
+        let (mut conn, _server) = pair(&format!(
+            "{{\"ok\":[{{{output},{modes}}}]}}\n{{\"ok\":[{{{output}}}]}}\n"
+        ));
+        assert_eq!(conn.frame().unwrap().as_micros(), 3571);
+        assert_eq!(conn.frame().unwrap().as_micros(), 16666, "no mode: 60 Hz");
+    }
+
+    #[test]
+    fn animate_moves_sets_then_unsets_umbriel_config() {
+        let (mut conn, server) = pair("{\"ok\":null}\n{\"ok\":null}\n");
+        conn.animate_moves(false).unwrap();
+        conn.animate_moves(true).unwrap();
+        let mut sent = BufReader::new(server);
+        let mut line = || {
+            let mut line = String::new();
+            sent.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let key = "animation.windows_move.enabled";
+        assert_eq!(line(), json!({"cmd": "config-set", "args": [key, "false"]}));
+        assert_eq!(line(), json!({"cmd": "config-unset", "args": [key]}));
     }
 
     #[test]
