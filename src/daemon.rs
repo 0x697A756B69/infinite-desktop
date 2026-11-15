@@ -1,6 +1,7 @@
-use crate::input::{self, Kind, BTN_LEFT, EV_KEY, EV_REL, REL_X, REL_Y};
+use crate::input::{self, Kind, Modifier, BTN_LEFT, EV_KEY, EV_REL, REL_X, REL_Y};
 use crate::input::{
-    KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA,
+    KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
+    KEY_RIGHTMETA, KEY_RIGHTSHIFT,
 };
 use crate::logic::{self, Action};
 use crate::umbriel::{runtime_path, Conn};
@@ -25,44 +26,64 @@ type Mice = Arc<Mutex<HashMap<PathBuf, File>>>;
 
 #[derive(Default)]
 struct Mods {
-    sup: bool,
-    alt: bool,
-    ctrl: bool,
+    held: u8, // Modifier bits
+    pan: u8,  // the bits that pan
     btn: bool,
 }
 
 impl Mods {
+    fn new(pan: &[Modifier]) -> Mods {
+        let pan = pan.iter().fold(0, |bits, &m| bits | m as u8);
+        Mods {
+            pan,
+            ..Mods::default()
+        }
+    }
+
     fn apply(&mut self, kind: Kind, ty: u16, code: u16, value: i32) {
         if ty != EV_KEY || value == 2 {
             return;
         }
         let down = value == 1;
-        match (kind, code) {
-            (Kind::Keyboard, KEY_LEFTMETA | KEY_RIGHTMETA) => self.sup = down,
-            (Kind::Keyboard, KEY_LEFTALT | KEY_RIGHTALT) => self.alt = down,
-            (Kind::Keyboard, KEY_LEFTCTRL | KEY_RIGHTCTRL) => self.ctrl = down,
-            (Kind::Mouse, BTN_LEFT) => self.btn = down,
-            _ => {}
+        let modifier = match (kind, code) {
+            (Kind::Keyboard, KEY_LEFTMETA | KEY_RIGHTMETA) => Modifier::Super,
+            (Kind::Keyboard, KEY_LEFTALT | KEY_RIGHTALT) => Modifier::Alt,
+            (Kind::Keyboard, KEY_LEFTCTRL | KEY_RIGHTCTRL) => Modifier::Ctrl,
+            (Kind::Keyboard, KEY_LEFTSHIFT | KEY_RIGHTSHIFT) => Modifier::Shift,
+            (Kind::Mouse, BTN_LEFT) => {
+                self.btn = down;
+                return;
+            }
+            _ => return,
+        };
+        if down {
+            self.held |= modifier as u8;
+        } else {
+            self.held &= !(modifier as u8);
         }
     }
 
+    fn held(&self, modifier: Modifier) -> bool {
+        self.held & modifier as u8 != 0
+    }
+
     fn pan(&self) -> bool {
-        self.sup && self.alt
+        self.held & self.pan == self.pan
     }
 
     fn active(&self) -> bool {
-        self.pan() || self.sup && self.btn && !self.ctrl
+        self.pan() || self.held(Modifier::Super) && self.btn && !self.held(Modifier::Ctrl)
     }
 }
 
-pub fn run(speed: f64) -> io::Result<()> {
+pub fn run(speed: f64, pan: &[Modifier]) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     let watch = input::watch(Path::new("/dev/input"))?;
     restore_animation(); // in case the daemon died mid-pan
     let mice = Mice::default();
     let copies = mice.clone();
     thread::spawn(move || scanner(watch, tx, copies));
-    let mut mods = Mods::default();
+    let mut mods = Mods::new(pan);
     for (kind, ty, code, value) in rx.iter() {
         let idle = !mods.active();
         mods.apply(kind, ty, code, value);
@@ -265,19 +286,28 @@ mod tests {
 
     #[test]
     fn mods_follow_python_rules() {
-        let mut mods = Mods::default();
-        mods.apply(Kind::Keyboard, 1, 125, 1);
-        assert!(mods.sup);
-        mods.apply(Kind::Keyboard, 1, 125, 2);
-        assert!(mods.sup, "repeat ignored");
-        mods.apply(Kind::Keyboard, 1, 100, 1);
-        assert!(mods.alt);
-        mods.apply(Kind::Keyboard, 1, 56, 0);
-        assert!(!mods.alt, "left and right alt share a flag");
+        let mut mods = Mods::new(&[Modifier::Super, Modifier::Alt]);
+        mods.apply(Kind::Keyboard, 1, 125, 1); // left super
+        mods.apply(Kind::Keyboard, 1, 125, 2); // repeat, ignored
+        mods.apply(Kind::Keyboard, 1, 100, 1); // right alt
+        assert!(mods.pan());
+        mods.apply(Kind::Keyboard, 1, 56, 0); // left alt up
+        assert!(!mods.pan(), "left and right alt share a flag");
         mods.apply(Kind::Keyboard, 1, 272, 1);
-        assert!(!mods.btn, "BTN_LEFT from a keyboard ignored");
+        assert!(!mods.active(), "BTN_LEFT from a keyboard ignored");
         mods.apply(Kind::Mouse, 1, 272, 1);
-        assert!(mods.btn);
-        assert!(!mods.ctrl);
+        assert!(mods.active(), "super+click");
+        mods.apply(Kind::Keyboard, 1, 29, 1); // left ctrl
+        assert!(!mods.active(), "not with ctrl");
+    }
+
+    #[test]
+    fn pan_keys_come_from_the_config() {
+        let mut mods = Mods::new(&[Modifier::Super, Modifier::Shift]);
+        mods.apply(Kind::Keyboard, 1, 125, 1);
+        mods.apply(Kind::Keyboard, 1, 56, 1);
+        assert!(!mods.pan(), "super+alt no longer pans");
+        mods.apply(Kind::Keyboard, 1, 54, 1); // right shift
+        assert!(mods.pan());
     }
 }

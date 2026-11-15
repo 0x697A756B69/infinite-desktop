@@ -1,3 +1,4 @@
+use crate::input::Modifier;
 use serde::Deserialize;
 use std::env;
 use std::fs;
@@ -9,6 +10,8 @@ use std::path::PathBuf;
 pub struct Config {
     pub speed: f64,
     pub step: i32,
+    /// Keys held together to pan the canvas.
+    pub pan: Vec<Modifier>,
 }
 
 impl Default for Config {
@@ -16,6 +19,7 @@ impl Default for Config {
         Config {
             speed: 1.0,
             step: 90,
+            pan: vec![Modifier::Super, Modifier::Alt],
         }
     }
 }
@@ -43,6 +47,10 @@ fn parse(text: &str) -> io::Result<Config> {
     if !(config.speed > 0.0 && config.speed.is_finite()) {
         return Err(io::Error::other("speed must be positive"));
     }
+    // Super alone is Super+click, the drag
+    if config.pan.iter().all(|&m| m == Modifier::Super) {
+        return Err(io::Error::other("pan needs a key besides super"));
+    }
     Ok(config)
 }
 
@@ -69,5 +77,18 @@ mod tests {
         assert!(parse(r#"{"step": 2000000000}"#).is_err());
         assert!(parse(r#"{"speed": 0}"#).is_err());
         assert!(parse(r#"{"speed": 1e999}"#).is_err());
+    }
+
+    #[test]
+    fn pan_keys_default_to_super_alt() {
+        assert_eq!(parse("{}").unwrap().pan, [Modifier::Super, Modifier::Alt]);
+        let c = parse(r#"{"pan": ["super", "shift"]}"#).unwrap();
+        assert_eq!(c.pan, [Modifier::Super, Modifier::Shift]);
+        assert!(parse(r#"{"pan": ["hyper"]}"#).is_err());
+        assert!(parse(r#"{"pan": []}"#).is_err());
+        assert!(
+            parse(r#"{"pan": ["super"]}"#).is_err(),
+            "super alone is the drag"
+        );
     }
 }

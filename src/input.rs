@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use std::ffi::{c_char, c_ulong, CString};
 use std::fs::{self, File};
 use std::io;
@@ -11,7 +12,8 @@ pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
 const KEY_A: u16 = 30;
 const KEY_Z: u16 = 44;
-const KEY_LEFTSHIFT: u16 = 42;
+pub const KEY_LEFTSHIFT: u16 = 42;
+pub const KEY_RIGHTSHIFT: u16 = 54;
 pub const KEY_LEFTMETA: u16 = 125;
 pub const KEY_RIGHTMETA: u16 = 126;
 pub const KEY_LEFTALT: u16 = 56;
@@ -19,6 +21,16 @@ pub const KEY_RIGHTALT: u16 = 100;
 pub const KEY_LEFTCTRL: u16 = 29;
 pub const KEY_RIGHTCTRL: u16 = 97;
 pub const BTN_LEFT: u16 = 272;
+
+/// A modifier key, one bit each; left and right share it, like in the Python.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Modifier {
+    Super = 1,
+    Alt = 2,
+    Ctrl = 4,
+    Shift = 8,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
