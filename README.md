@@ -1,0 +1,100 @@
+# infinite-desktop
+
+An infinite 2D canvas of floating windows for the Umbriel Wayland compositor. Instead of switching workspaces, you pan around one big desktop.
+
+It is a Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodscommits/hyprland-infinitie-desktop-v2), originally written in Python for Hyprland.
+
+## What it does
+
+A small daemon watches your keyboards and mice and moves the floating windows of the active workspace:
+
+- **Super+Alt + mouse**: pan the whole canvas. It moves like a game camera: the canvas eases after the mouse and glides on a little when you let go. While panning, the mouse belongs to the daemon, so Umbriel sees no clicks or motion.
+- **Super+click drag**: Umbriel moves the window. When it reaches a screen edge, the rest of the canvas is pushed the other way.
+
+The rest are one-shot commands, meant to be bound to keys in Umbriel:
+
+| Command | Effect |
+|---|---|
+| `navigate <dir>` | Focus the nearest window in that direction and pan it to the center |
+| `move <dir>` | Move the focused floating window; at the screen edge the canvas scrolls instead |
+| `move-tiled <dir>` | Same for a floating window, Umbriel's own move for a tiled one |
+| `resize <dir>` | Grow (`right`, `down`) or shrink (`left`, `up`) the focused floating window |
+| `toggle` | Tile every floating window of the workspace, or put them back where they were |
+
+`<dir>` is `left`, `right`, `up` or `down`.
+
+## Install
+
+With Nix:
+
+```sh
+nix build
+```
+
+or use the flake's `packages.default` from your system configuration. Without Nix, `cargo build --release` works too.
+
+The daemon reads `/dev/input/event*` directly, so your user must be in the `input` group.
+
+## Setup
+
+Start the daemon with your session, for example from Umbriel's autostart. The optional argument is the pan speed:
+
+```sh
+infinite-desktop daemon 1.6
+```
+
+Then bind the commands. With Home Manager, the setup this was written for looks like:
+
+```nix
+programs.umbriel.settings.general.autostart = [
+  "${infinite}/bin/infinite-desktop daemon 1.6 > /tmp/infinite-desktop.log 2>&1"
+];
+programs.umbriel.settings.keybinds = {
+  "Mod+Left" = "spawn ${infinite}/bin/infinite-desktop navigate left";
+  "Mod+Shift+Left" = "spawn ${infinite}/bin/infinite-desktop move left";
+  "Mod+Ctrl+Left" = "spawn ${infinite}/bin/infinite-desktop resize left";
+  "Mod+Alt+Left" = "spawn ${infinite}/bin/infinite-desktop move-tiled left";
+  # … and the same for Right, Up, Down
+  "Mod+D" = "spawn ${infinite}/bin/infinite-desktop toggle";
+};
+```
+
+## Configuration
+
+Everything is optional. `~/.config/infinite-desktop/config.json` (or under `$XDG_CONFIG_HOME`):
+
+```json
+{
+  "speed": 1.6,
+  "step": 90,
+  "pan": ["super", "alt"]
+}
+```
+
+- `speed`: pan speed, used when the daemon gets no argument. Default `1.0`.
+- `step`: pixels per `move` or `resize`. Default `90`.
+- `pan`: keys held together to pan, among `super`, `alt`, `ctrl` and `shift`. It needs at least one key besides `super`, since Super alone is the drag. Default `["super", "alt"]`.
+
+An unknown key or a bad value is reported with the file name, and the command stops.
+
+To invert the pan direction, write `inverse` to `$XDG_RUNTIME_DIR/infinite-desktop-state`. It is read at the start of each pan.
+
+## How it stays light
+
+At rest the daemon does nothing: it sleeps until an input event arrives, and notices new devices through `inotify` rather than polling. It only talks to Umbriel during a gesture, over its socket. While panning it runs one step per screen refresh and turns off Umbriel's window-move animation, then gives it back.
+
+## Development
+
+```sh
+nix develop
+cargo test
+python3 tests/capture.py   # regenerate tests/cases/*.json from the original Python
+```
+
+`capture.py` expects a checkout of the original project's `scripts/` in `~/Projets/infinitie-desktop-python/repo/scripts`.
+
+The tests in `tests/cases/` are captured from the original scripts, so the port is checked against what they actually did.
+
+## License
+
+MIT
