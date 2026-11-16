@@ -1,9 +1,10 @@
-use crate::input::{self, Kind, Modifier, BTN_LEFT, EV_KEY, EV_REL, REL_X, REL_Y};
+use crate::input::{self, Kind, Modifier, BTN_LEFT, EV_KEY, EV_REL, REL_WHEEL, REL_X, REL_Y};
 use crate::input::{
     KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
     KEY_RIGHTMETA, KEY_RIGHTSHIFT,
 };
 use crate::logic::{self, Action};
+use crate::overlay::Overlay;
 use crate::umbriel::{runtime_path, Conn};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -107,14 +108,16 @@ fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io
         .and_then(fs::read_to_string)
         .is_ok_and(|s| s.trim() == "inverse");
     let sign = if inverted { -1.0 } else { 1.0 };
-    let (mut pan, mut raw) = ([0.0; 2], [0; 2]);
+    let (mut pan, mut raw, mut wheel) = ([0.0; 2], [0; 2], 0);
     let mut dragged = None;
     let mut camera = logic::Camera::default();
+    let mut zoom: Option<Zoom> = None;
+    let mut target = 1.0; // the scale the zoom heads for
     let mut still = false; // Umbriel move animation turned off
     let frame = c.frame()?;
     let (mut last, mut next) = (Instant::now(), Instant::now() + frame);
     let mut grabbed = false;
-    while mods.active() || camera.moving() {
+    while mods.active() || camera.moving() || zoom.is_some() {
         // a button already down when the pan starts would never come up for Umbriel
         let want = mods.pan() && (grabbed || !mods.btn);
         if want != grabbed {
@@ -128,14 +131,18 @@ fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io
                     let i = usize::from(code);
                     raw[i] += value;
                     if mods.pan() {
-                        pan[i] += f64::from(value) * speed * sign;
+                        // the canvas follows the mouse on screen, whatever the zoom
+                        let scale = zoom.as_ref().map_or(1.0, |z| z.scale);
+                        pan[i] += f64::from(value) * speed * sign / scale;
                     }
+                } else if kind == Kind::Mouse && ty == EV_REL && code == REL_WHEEL && mods.pan() {
+                    wheel += value;
                 }
                 continue;
             }
             // a fixed schedule, without catching up after a stall
             Err(RecvTimeoutError::Timeout) => {
-                let period = if mods.pan() || camera.moving() {
+                let period = if mods.pan() || camera.moving() || zoom.is_some() {
                     frame
                 } else {
                     DRAG_FRAME
@@ -146,16 +153,48 @@ fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io
         }
         let dt = (Instant::now() - last).min(MAX_FRAME);
         last = Instant::now();
-        let actions = if mods.pan() || camera.moving() {
+        let actions = if mods.pan() || camera.moving() || zoom.is_some() {
             dragged = None;
             if !still {
-                c.animate_moves(false)?;
+                c.animate("windows_move", false)?;
                 still = true;
             }
             // the motion of the frame where the keys went up still counts
             let input = (mods.pan() || pan != [0.0; 2]).then_some(pan);
             let (dx, dy) = camera.step(input, dt.as_secs_f64());
-            shift(c, None, dx, dy)?
+            // zoomed out only while the keys are held
+            target = if mods.pan() {
+                logic::zoom(target, wheel)
+            } else {
+                1.0
+            };
+            if zoom.is_none() && target < 1.0 {
+                // Umbriel would fade the view in while the windows hide under it
+                c.animate("layers", false)?;
+                match Zoom::open(c) {
+                    Ok(opened) => zoom = Some(opened),
+                    Err(e) => {
+                        eprintln!("infinite-desktop: zoom: {e}");
+                        c.animate("layers", true)?;
+                        target = 1.0;
+                    }
+                }
+                last = Instant::now(); // the time spent opening is no step of the zoom
+            }
+            if let Some(z) = &mut zoom {
+                z.scale = logic::ease(z.scale, target, dt.as_secs_f64());
+                z.overlay.frame(z.scale, dx, dy)?;
+            }
+            let moves = shift(c, None, dx, dy)?;
+            if zoom.as_ref().is_some_and(|z| z.scale == 1.0) {
+                // the real windows catch up with the view, then it goes over them
+                logged(c.send(&moves))?;
+                zoom = None;
+                c.animate("layers", true)?;
+                Vec::new()
+            } else {
+                moves
+            }
         } else if raw == [0, 0] {
             Vec::new() // dragging, but the mouse did not move
         } else {
@@ -174,13 +213,51 @@ fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io
                 }
             }
         };
-        (pan, raw) = ([0.0; 2], [0; 2]);
+        (pan, raw, wheel) = ([0.0; 2], [0; 2], 0);
         logged(c.send(&actions))?;
     }
     if still {
-        c.animate_moves(true)?;
+        c.animate("windows_move", true)?;
     }
     Ok(())
+}
+
+/// The zoomed-out view of the floating windows of the active workspace, the
+/// focused one on top. The real windows hide under it, and come back when it
+/// goes, even when the gesture fails.
+struct Zoom {
+    overlay: Overlay,
+    scale: f64,
+}
+
+impl Zoom {
+    fn open(c: &mut Conn) -> io::Result<Zoom> {
+        let workspace = c.active_workspace()?;
+        // Umbriel answers an error when nothing has the focus: no window on top
+        // then; a broken connection fails the next request anyway
+        let focused = c.focused_window().unwrap_or(None).map(|w| w.id);
+        let mut windows = c.windows()?;
+        windows.retain(|w| w.floating && w.workspace == workspace);
+        windows.sort_by_key(|w| Some(&w.id) == focused.as_ref());
+        let overlay = Overlay::open(&windows, c.screen()?)?;
+        c.send(&[Action::ShowDesktop])?;
+        Ok(Zoom {
+            overlay,
+            scale: 1.0,
+        })
+    }
+}
+
+impl Drop for Zoom {
+    fn drop(&mut self) {
+        if let Err(e) = Conn::open().and_then(|mut c| c.send(&[Action::ShowDesktop])) {
+            eprintln!("infinite-desktop: windows left hidden: {e}");
+        }
+        // the view goes once the real windows are back on screen under it
+        if let Err(e) = self.overlay.settle() {
+            eprintln!("infinite-desktop: zoom: {e}");
+        }
+    }
 }
 
 /// Moves the floating windows of the active workspace, read afresh like the Python.
@@ -201,10 +278,13 @@ fn shift(c: &mut Conn, except: Option<&String>, dx: i32, dy: i32) -> io::Result<
         .collect())
 }
 
-/// Gives Umbriel its move animation back after a gesture that failed mid-pan.
+/// Gives Umbriel its animations back after a gesture that failed mid-pan.
 /// Usually there is nothing to give back, and Umbriel says so: not an error.
 fn restore_animation() {
-    let _ = Conn::open().and_then(|mut c| c.animate_moves(true));
+    if let Ok(mut c) = Conn::open() {
+        let _ = c.animate("windows_move", true);
+        let _ = c.animate("layers", true);
+    }
 }
 
 /// Takes the mice away from Umbriel, or gives them back. The kernel gives them

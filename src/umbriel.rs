@@ -161,14 +161,14 @@ impl Conn {
         })
     }
 
-    /// Turns Umbriel's own move animation off (it lags behind a pan) or back to
-    /// what the user's config says.
-    pub fn animate_moves(&mut self, on: bool) -> io::Result<()> {
-        const KEY: &str = "animation.windows_move.enabled";
+    /// Turns one of Umbriel's animations off (`windows_move` lags behind a pan,
+    /// `layers` fades the zoomed-out view in) or back to what the user's config says.
+    pub fn animate(&mut self, what: &str, on: bool) -> io::Result<()> {
+        let key = format!("animation.{what}.enabled");
         let request = if on {
-            json!({"cmd": "config-unset", "args": [KEY]})
+            json!({"cmd": "config-unset", "args": [key]})
         } else {
-            json!({"cmd": "config-set", "args": [KEY, "false"]})
+            json!({"cmd": "config-set", "args": [key, "false"]})
         };
         writeln!(self.writer, "{request}")?;
         self.reply().map(drop)
@@ -224,6 +224,7 @@ fn to_json(action: &Action, area: &Area) -> Value {
         Action::ToggleFloating { window } => {
             json!({"action": "window-toggle-floating", "window": window})
         }
+        Action::ShowDesktop => json!({"action": "workspace-toggle-show-desktop"}),
     };
     json["cmd"] = "action".into();
     json
@@ -299,6 +300,10 @@ mod tests {
                 Action::ToggleFloating { window: id() },
                 json!({"cmd": "action", "action": "window-toggle-floating", "window": "a"}),
             ),
+            (
+                Action::ShowDesktop,
+                json!({"cmd": "action", "action": "workspace-toggle-show-desktop"}),
+            ),
         ];
         for (action, expected) in cases {
             let area = Area {
@@ -323,17 +328,17 @@ mod tests {
     }
 
     #[test]
-    fn animate_moves_sets_then_unsets_umbriel_config() {
+    fn animate_sets_then_unsets_umbriel_config() {
         let (mut conn, server) = pair("{\"ok\":null}\n{\"ok\":null}\n");
-        conn.animate_moves(false).unwrap();
-        conn.animate_moves(true).unwrap();
+        conn.animate("layers", false).unwrap();
+        conn.animate("layers", true).unwrap();
         let mut sent = BufReader::new(server);
         let mut line = || {
             let mut line = String::new();
             sent.read_line(&mut line).unwrap();
             serde_json::from_str::<Value>(&line).unwrap()
         };
-        let key = "animation.windows_move.enabled";
+        let key = "animation.layers.enabled";
         assert_eq!(line(), json!({"cmd": "config-set", "args": [key, "false"]}));
         assert_eq!(line(), json!({"cmd": "config-unset", "args": [key]}));
     }

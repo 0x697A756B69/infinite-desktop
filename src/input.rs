@@ -10,6 +10,7 @@ pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;
 pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
+pub const REL_WHEEL: u16 = 8;
 const KEY_A: u16 = 30;
 const KEY_Z: u16 = 44;
 pub const KEY_LEFTSHIFT: u16 = 42;

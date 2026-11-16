@@ -9,6 +9,7 @@ It is a Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodsco
 A small daemon watches your keyboards and mice and moves the floating windows of the active workspace:
 
 - **Super+Alt + mouse**: pan the whole canvas. It moves like a game camera: the canvas eases after the mouse and glides on a little when you let go. While panning, the mouse belongs to the daemon, so Umbriel sees no clicks or motion.
+- **Super+Alt + wheel**: zoom out to see more of the canvas, down to a quarter. Each window is shown as a snapshot, scaled by Umbriel around the screen center, over your wallpaper (the real windows hide meanwhile); panning still works, faster the further out you are. Letting go of the keys zooms back in where you panned to.
 - **Super+click drag**: Umbriel moves the window. When it reaches a screen edge, the rest of the canvas is pushed the other way.
 
 The rest are one-shot commands, meant to be bound to keys in Umbriel:

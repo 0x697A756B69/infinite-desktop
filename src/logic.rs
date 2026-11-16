@@ -88,6 +88,7 @@ pub enum Action {
     FocusDir { dir: Dir },
     MoveTiled { dir: Dir },
     ToggleFloating { window: String },
+    ShowDesktop, // hides the floating windows of the workspace, or gives them back
 }
 
 pub fn resize(active: &Window, dir: Dir, step: i32) -> Option<Action> {
@@ -355,6 +356,24 @@ pub fn shuffle<T>(items: &mut [T], rng: &mut Rng) {
     }
 }
 
+/// The screen scale `notches` wheel notches away from `scale`: levels are
+/// powers of 2^(1/4), from 1/4 to 1, as the canvas only zooms out.
+pub fn zoom(scale: f64, notches: i32) -> f64 {
+    let level = (scale.log2() * 4.0).round() as i32 + notches;
+    2f64.powf(f64::from(level.clamp(-8, 0)) / 4.0)
+}
+
+/// One frame of `dt` seconds of the zoom easing from `from` to `to`.
+pub fn ease(from: f64, to: f64, dt: f64) -> f64 {
+    // in ratios, not differences: halving the scale always takes as long
+    let scale = from * (to / from).powf(1.0 - (-dt / ZOOM_EASE).exp());
+    if (to - scale).abs() < 0.001 {
+        to
+    } else {
+        scale
+    }
+}
+
 pub fn load_saved(text: Option<&str>) -> Saved {
     text.and_then(|t| serde_json::from_str(t).ok())
         .unwrap_or_default()
@@ -385,6 +404,8 @@ const VELOCITY: f64 = 0.040;
 const GLIDE: f64 = 0.180;
 /// Glide speed in px/s under which the canvas stops.
 const STOP_SPEED: f64 = 25.0;
+/// Seconds for the zoom to go 63 % of the way to its target.
+const ZOOM_EASE: f64 = 0.15; // long enough for wheel notches to blend into one move
 
 /// Pans like a game camera: the canvas eases toward where the mouse took it
 /// and, once released, glides on at the speed it had, slowing down.
@@ -715,6 +736,33 @@ mod tests {
         assert_ne!(items, (0..50).collect::<Vec<_>>());
         items.sort();
         assert_eq!(items, (0..50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn zoom_moves_out_by_quarter_octaves_down_to_a_quarter() {
+        assert_eq!(zoom(1.0, -4), 0.5);
+        assert_eq!(zoom(0.5, 1), 2f64.powf(-0.75));
+        assert_eq!(
+            zoom(0.8409, 1),
+            1.0,
+            "a scale read back rounded still finds its level"
+        );
+        assert_eq!(zoom(0.25, -1), 0.25);
+        assert_eq!(zoom(1.0, 1), 1.0, "no zoom in");
+    }
+
+    #[test]
+    fn ease_reaches_the_target_and_stays() {
+        let mut scale = 1.0;
+        for _ in 0..500 {
+            scale = ease(scale, 0.5, 0.004);
+        }
+        assert_eq!(scale, 0.5);
+        assert!(ease(1.0, 0.5, 0.004) > 0.98, "eases in, no jump");
+        // as fast from 1 to 1/2 as from 1/2 to 1/4: the same 63 % of the way
+        let factor = |from: f64, to: f64| (ease(from, to, 0.15) / from).ln() / (to / from).ln();
+        assert!((factor(1.0, 0.5) - factor(0.5, 0.25)).abs() < 1e-9);
+        assert!((factor(1.0, 0.5) - (1.0 - (-1f64).exp())).abs() < 1e-9);
     }
 
     #[test]
