@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: infinite-desktop daemon [speed]
        infinite-desktop navigate|move|move-tiled|resize <left|right|up|down>
-       infinite-desktop toggle";
+       infinite-desktop toggle|spread";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,6 +21,7 @@ fn main() -> ExitCode {
             Err(_) => return usage(),
         },
         ["toggle"] => commands::toggle(),
+        ["spread"] => config::load().and_then(|c| commands::spread(c.gap)),
         [cmd @ ("navigate" | "move" | "move-tiled" | "resize"), dir] => match dir.parse() {
             Ok(dir) => config::load().and_then(|c| commands::with_dir(cmd, dir, c.step)),
             Err(()) => return usage(),

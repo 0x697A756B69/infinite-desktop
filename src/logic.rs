@@ -272,6 +272,48 @@ pub fn toggle(saved: &mut Saved, workspace: &str, windows: &[Window]) -> Vec<Act
     floating.iter().map(|w| toggle_floating(w)).collect()
 }
 
+/// Lays the windows out around `center`: the focused one in the middle, then
+/// each of `others` in turn on the free spot closest to the center, right
+/// next to a window already placed and `gap` pixels from every other.
+pub fn spread(focused: &Window, others: &[Window], center: (i32, i32), gap: i32) -> Vec<Action> {
+    let (cx, cy) = center;
+    let mut placed = vec![(focused, cx - focused.w / 2, cy - focused.h / 2)];
+    for w in others {
+        let spots = placed.iter().flat_map(|&(p, x, y)| {
+            let (mid_x, mid_y) = (x + (p.w - w.w) / 2, y + (p.h - w.h) / 2);
+            [
+                (x + p.w + gap, mid_y),
+                (x - gap - w.w, mid_y),
+                (mid_x, y + p.h + gap),
+                (mid_x, y - gap - w.h),
+            ]
+        });
+        let free = |&(x, y): &(i32, i32)| {
+            placed.iter().all(|&(p, px, py)| {
+                x + w.w + gap <= px
+                    || px + p.w + gap <= x
+                    || y + w.h + gap <= py
+                    || py + p.h + gap <= y
+            })
+        };
+        let distance = |&(x, y): &(i32, i32)| {
+            let (dx, dy) = (i64::from(x + w.w / 2 - cx), i64::from(y + w.h / 2 - cy));
+            dx * dx + dy * dy
+        };
+        // right of the rightmost window is always free
+        let (x, y) = spots.filter(free).min_by_key(distance).unwrap();
+        placed.push((w, x, y));
+    }
+    placed
+        .into_iter()
+        .map(|(w, x, y)| Action::MoveTo {
+            window: w.id.clone(),
+            x,
+            y,
+        })
+        .collect()
+}
+
 pub fn load_saved(text: Option<&str>) -> Saved {
     text.and_then(|t| serde_json::from_str(t).ok())
         .unwrap_or_default()
@@ -352,7 +394,7 @@ fn is_protected(w: &Window) -> bool {
     PROTECTED_APPS.iter().any(|p| app.contains(p))
 }
 
-fn toggle_floating(w: &Window) -> Action {
+pub fn toggle_floating(w: &Window) -> Action {
     Action::ToggleFloating {
         window: w.id.clone(),
     }
@@ -532,6 +574,65 @@ mod tests {
         assert_eq!(cam.step(Some([0.0; 2]), DT), (0, 0));
         assert_eq!(cam.step(None, DT), (0, 0));
         assert!(!cam.moving());
+    }
+
+    fn sized(id: &str, w: i32, h: i32) -> Window {
+        let json = format!(
+            r#"{{"id":"{id}","x":0,"y":0,"w":{w},"h":{h},"floating":true,"workspace":"1","app_id":"","title":""}}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    /// (x, y, w, h) of each window once spread, in the order of `windows`.
+    fn spread_rects(focused: &Window, others: &[Window], gap: i32) -> Vec<(i32, i32, i32, i32)> {
+        let actions = spread(focused, others, (1280, 720), gap);
+        std::iter::once(focused)
+            .chain(others)
+            .map(|w| {
+                let at = actions.iter().find_map(|a| match a {
+                    Action::MoveTo { window, x, y } if *window == w.id => Some((*x, *y)),
+                    _ => None,
+                });
+                let (x, y) = at.unwrap_or_else(|| panic!("{} not moved", w.id));
+                (x, y, w.w, w.h)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn spread_centers_the_focused_window() {
+        assert_eq!(
+            spread_rects(&sized("a", 800, 600), &[], 30),
+            [(880, 420, 800, 600)]
+        );
+    }
+
+    #[test]
+    fn spread_keeps_the_gap_between_all_windows() {
+        let others = [
+            sized("b", 800, 600),
+            sized("c", 400, 900),
+            sized("d", 1200, 300),
+            sized("e", 500, 500),
+            sized("f", 300, 300),
+        ];
+        let rects = spread_rects(&sized("a", 1000, 700), &others, 30);
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                let apart = a.0 + a.2 + 30 <= b.0
+                    || b.0 + b.2 + 30 <= a.0
+                    || a.1 + a.3 + 30 <= b.1
+                    || b.1 + b.3 + 30 <= a.1;
+                assert!(apart, "{a:?} and {b:?} closer than the gap");
+            }
+        }
+    }
+
+    #[test]
+    fn spread_packs_next_to_the_focused_window() {
+        // the closest free spot of an 800x600 window is right under it
+        let rects = spread_rects(&sized("a", 800, 600), &[sized("b", 800, 600)], 30);
+        assert_eq!(rects[1], (880, 420 + 600 + 30, 800, 600));
     }
 
     #[test]

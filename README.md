@@ -20,6 +20,7 @@ The rest are one-shot commands, meant to be bound to keys in Umbriel:
 | `move-tiled <dir>` | Same for a floating window, Umbriel's own move for a tiled one |
 | `resize <dir>` | Grow (`right`, `down`) or shrink (`left`, `up`) the focused floating window |
 | `toggle` | Tile every floating window of the workspace, or put them back where they were |
+| `spread` | Float every window of the workspace and scatter them around the focused one, which goes to the center: a new random cluster each time, `gap` pixels apart |
 
 `<dir>` is `left`, `right`, `up` or `down`.
 
@@ -56,6 +57,7 @@ programs.umbriel.settings.keybinds = {
   "Mod+Alt+Left" = "spawn ${infinite}/bin/infinite-desktop move-tiled left";
   # … and the same for Right, Up, Down
   "Mod+D" = "spawn ${infinite}/bin/infinite-desktop toggle";
+  "Mod+G" = "spawn ${infinite}/bin/infinite-desktop spread";
 };
 ```
 
@@ -67,12 +69,14 @@ Everything is optional. `~/.config/infinite-desktop/config.json` (or under `$XDG
 {
   "speed": 1.6,
   "step": 90,
+  "gap": 30,
   "pan": ["super", "alt"]
 }
 ```
 
 - `speed`: pan speed, used when the daemon gets no argument. Default `1.0`.
 - `step`: pixels per `move` or `resize`. Default `90`.
+- `gap`: pixels between windows laid out by `spread`, from 0 to 1000. Default `30`.
 - `pan`: keys held together to pan, among `super`, `alt`, `ctrl` and `shift`. It needs at least one key besides `super`, since Super alone is the drag. Default `["super", "alt"]`.
 
 An unknown key or a bad value is reported with the file name, and the command stops.

@@ -10,6 +10,8 @@ use std::path::PathBuf;
 pub struct Config {
     pub speed: f64,
     pub step: i32,
+    /// Pixels between windows laid out by `spread`.
+    pub gap: i32,
     /// Keys held together to pan the canvas.
     pub pan: Vec<Modifier>,
 }
@@ -19,6 +21,7 @@ impl Default for Config {
         Config {
             speed: 1.0,
             step: 90,
+            gap: 30,
             pan: vec![Modifier::Super, Modifier::Alt],
         }
     }
@@ -44,6 +47,9 @@ fn parse(text: &str) -> io::Result<Config> {
     if !(1..=10_000).contains(&config.step) {
         return Err(io::Error::other("step must be between 1 and 10000"));
     }
+    if !(0..=1000).contains(&config.gap) {
+        return Err(io::Error::other("gap must be between 0 and 1000"));
+    }
     if !(config.speed > 0.0 && config.speed.is_finite()) {
         return Err(io::Error::other("speed must be positive"));
     }
@@ -61,7 +67,7 @@ mod tests {
     #[test]
     fn empty_config_gives_defaults() {
         let c = parse("{}").unwrap();
-        assert_eq!((c.speed, c.step), (1.0, 90));
+        assert_eq!((c.speed, c.step, c.gap), (1.0, 90, 30));
     }
 
     #[test]
@@ -77,6 +83,8 @@ mod tests {
         assert!(parse(r#"{"step": 2000000000}"#).is_err());
         assert!(parse(r#"{"speed": 0}"#).is_err());
         assert!(parse(r#"{"speed": 1e999}"#).is_err());
+        assert!(parse(r#"{"gap": -1}"#).is_err());
+        assert!(parse(r#"{"gap": 5000}"#).is_err());
     }
 
     #[test]
