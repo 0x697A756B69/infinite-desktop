@@ -1,4 +1,4 @@
-use crate::logic::{self, Action, Dir};
+use crate::logic::{self, Action, Dir, Rng};
 use crate::umbriel::{runtime_path, Conn};
 use std::fs::{self, File, TryLockError};
 use std::io;
@@ -72,39 +72,12 @@ pub fn spread(gap: i32) -> io::Result<()> {
         return Ok(());
     };
     let focused = windows.swap_remove(i);
-    shuffle(&mut windows);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let mut rng = Rng::new(now.map_or(0, |d| d.as_nanos() as u64));
+    logic::shuffle(&mut windows, &mut rng);
     let s = conn.screen()?;
-    let mut actions = logic::spread(&focused, &windows, (s.x + s.w / 2, s.y + s.h / 2), gap);
+    let center = (s.x + s.w / 2, s.y + s.h / 2);
+    let mut actions = logic::spread(&focused, &windows, center, gap, &mut rng);
     actions.push(Action::Focus { window: focused.id });
     conn.send(&actions)
-}
-
-/// Fisher–Yates with a xorshift seeded by the clock: random enough for a layout.
-fn shuffle<T>(items: &mut [T]) {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let mut seed = now.map_or(1, |d| d.as_nanos() as u64) | 1;
-    for i in (1..items.len()).rev() {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        items.swap(i, (seed % (i as u64 + 1)) as usize);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shuffle_keeps_every_item() {
-        let mut items: Vec<u32> = (0..50).collect();
-        shuffle(&mut items);
-        assert_ne!(
-            items,
-            (0..50).collect::<Vec<_>>(),
-            "1 chance in 50! to fail"
-        );
-        items.sort();
-        assert_eq!(items, (0..50).collect::<Vec<_>>());
-    }
 }

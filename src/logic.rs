@@ -272,36 +272,49 @@ pub fn toggle(saved: &mut Saved, workspace: &str, windows: &[Window]) -> Vec<Act
     floating.iter().map(|w| toggle_floating(w)).collect()
 }
 
-/// Lays the windows out around `center`: the focused one in the middle, then
-/// each of `others` in turn on the free spot closest to the center, right
-/// next to a window already placed and `gap` pixels from every other.
-pub fn spread(focused: &Window, others: &[Window], center: (i32, i32), gap: i32) -> Vec<Action> {
+/// Pixels a window advances at a time when it looks for a free spot.
+const MARCH: i32 = 10;
+/// Directions each window tries: more gives a rounder, tighter cloud.
+const TRIES: usize = 6;
+
+/// Lays the windows out in a loose cloud around `center`: the focused one in
+/// the middle, then each of `others` in turn heads off in a few random
+/// directions and keeps the one where it stops nearest, at the first spot
+/// that leaves its own random gap, between `gap` and twice `gap`, to every
+/// window already placed.
+pub fn spread(
+    focused: &Window,
+    others: &[Window],
+    center: (i32, i32),
+    gap: i32,
+    rng: &mut Rng,
+) -> Vec<Action> {
     let (cx, cy) = center;
     let mut placed = vec![(focused, cx - focused.w / 2, cy - focused.h / 2)];
     for w in others {
-        let spots = placed.iter().flat_map(|&(p, x, y)| {
-            let (mid_x, mid_y) = (x + (p.w - w.w) / 2, y + (p.h - w.h) / 2);
-            [
-                (x + p.w + gap, mid_y),
-                (x - gap - w.w, mid_y),
-                (mid_x, y + p.h + gap),
-                (mid_x, y - gap - w.h),
-            ]
-        });
-        let free = |&(x, y): &(i32, i32)| {
+        let room = gap + (rng.unit() * f64::from(gap)) as i32;
+        let free = |x: i32, y: i32| {
             placed.iter().all(|&(p, px, py)| {
-                x + w.w + gap <= px
-                    || px + p.w + gap <= x
-                    || y + w.h + gap <= py
-                    || py + p.h + gap <= y
+                x + w.w + room <= px
+                    || px + p.w + room <= x
+                    || y + w.h + room <= py
+                    || py + p.h + room <= y
             })
         };
-        let distance = |&(x, y): &(i32, i32)| {
-            let (dx, dy) = (i64::from(x + w.w / 2 - cx), i64::from(y + w.h / 2 - cy));
-            dx * dx + dy * dy
-        };
-        // right of the rightmost window is always free
-        let (x, y) = spots.filter(free).min_by_key(distance).unwrap();
+        let (_, x, y) = (0..TRIES)
+            .map(|_| {
+                let (sin, cos) = (rng.unit() * std::f64::consts::TAU).sin_cos();
+                (0..)
+                    .map(|k| k * MARCH)
+                    .map(|r| {
+                        let (x, y) = (f64::from(r) * cos, f64::from(r) * sin);
+                        (r, cx - w.w / 2 + x as i32, cy - w.h / 2 + y as i32)
+                    })
+                    .find(|&(_, x, y)| free(x, y)) // far enough is always free
+                    .unwrap()
+            })
+            .min_by_key(|&(r, _, _)| r)
+            .unwrap();
         placed.push((w, x, y));
     }
     placed
@@ -312,6 +325,34 @@ pub fn spread(focused: &Window, others: &[Window], center: (i32, i32), gap: i32)
             y,
         })
         .collect()
+}
+
+/// xorshift64: random enough for a layout, without a dependency.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed | 1) // zero would stay zero
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// In [0, 1).
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// Fisher–Yates.
+pub fn shuffle<T>(items: &mut [T], rng: &mut Rng) {
+    for i in (1..items.len()).rev() {
+        items.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+    }
 }
 
 pub fn load_saved(text: Option<&str>) -> Saved {
@@ -584,8 +625,13 @@ mod tests {
     }
 
     /// (x, y, w, h) of each window once spread, in the order of `windows`.
-    fn spread_rects(focused: &Window, others: &[Window], gap: i32) -> Vec<(i32, i32, i32, i32)> {
-        let actions = spread(focused, others, (1280, 720), gap);
+    fn spread_rects(
+        focused: &Window,
+        others: &[Window],
+        gap: i32,
+        seed: u64,
+    ) -> Vec<(i32, i32, i32, i32)> {
+        let actions = spread(focused, others, (1280, 720), gap, &mut Rng::new(seed));
         std::iter::once(focused)
             .chain(others)
             .map(|w| {
@@ -599,10 +645,23 @@ mod tests {
             .collect()
     }
 
+    /// Pixels between two rectangles along the axis that separates them most.
+    fn apart(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> i32 {
+        [
+            b.0 - a.0 - a.2,
+            a.0 - b.0 - b.2,
+            b.1 - a.1 - a.3,
+            a.1 - b.1 - b.3,
+        ]
+        .into_iter()
+        .max()
+        .unwrap()
+    }
+
     #[test]
     fn spread_centers_the_focused_window() {
         assert_eq!(
-            spread_rects(&sized("a", 800, 600), &[], 30),
+            spread_rects(&sized("a", 800, 600), &[], 30, 1),
             [(880, 420, 800, 600)]
         );
     }
@@ -616,23 +675,46 @@ mod tests {
             sized("e", 500, 500),
             sized("f", 300, 300),
         ];
-        let rects = spread_rects(&sized("a", 1000, 700), &others, 30);
-        for (i, a) in rects.iter().enumerate() {
-            for b in &rects[i + 1..] {
-                let apart = a.0 + a.2 + 30 <= b.0
-                    || b.0 + b.2 + 30 <= a.0
-                    || a.1 + a.3 + 30 <= b.1
-                    || b.1 + b.3 + 30 <= a.1;
-                assert!(apart, "{a:?} and {b:?} closer than the gap");
+        for seed in 0..50 {
+            let rects = spread_rects(&sized("a", 1000, 700), &others, 30, seed);
+            for (i, &a) in rects.iter().enumerate() {
+                for &b in &rects[i + 1..] {
+                    assert!(apart(a, b) >= 30, "{a:?} and {b:?} closer than the gap");
+                }
             }
         }
     }
 
     #[test]
-    fn spread_packs_next_to_the_focused_window() {
-        // the closest free spot of an 800x600 window is right under it
-        let rects = spread_rects(&sized("a", 800, 600), &[sized("b", 800, 600)], 30);
-        assert_eq!(rects[1], (880, 420 + 600 + 30, 800, 600));
+    fn spread_packs_each_window_against_the_others() {
+        // its own gap is at most twice the gap, plus one step of the march
+        let others = [sized("b", 800, 600), sized("c", 400, 900)];
+        for seed in 0..50 {
+            let rects = spread_rects(&sized("a", 1000, 700), &others, 30, seed);
+            for (i, &w) in rects.iter().enumerate().skip(1) {
+                let nearest = rects[..i].iter().map(|&p| apart(p, w)).min().unwrap();
+                assert!(nearest < 60 + MARCH, "{w:?} floats {nearest} px away");
+            }
+        }
+    }
+
+    #[test]
+    fn spread_changes_with_the_seed() {
+        let others = [sized("b", 800, 600), sized("c", 400, 900)];
+        let a = sized("a", 1000, 700);
+        assert_ne!(
+            spread_rects(&a, &others, 30, 1),
+            spread_rects(&a, &others, 30, 2)
+        );
+    }
+
+    #[test]
+    fn shuffle_keeps_every_item() {
+        let mut items: Vec<u32> = (0..50).collect();
+        shuffle(&mut items, &mut Rng::new(7));
+        assert_ne!(items, (0..50).collect::<Vec<_>>());
+        items.sort();
+        assert_eq!(items, (0..50).collect::<Vec<_>>());
     }
 
     #[test]
