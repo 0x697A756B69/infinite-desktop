@@ -21,7 +21,7 @@ The rest are one-shot commands, meant to be bound to keys in Umbriel:
 | `move <dir>` | Move the focused floating window; at the screen edge the canvas scrolls instead |
 | `move-tiled <dir>` | Same for a floating window, Umbriel's own move for a tiled one |
 | `resize <dir>` | Grow (`right`, `down`) or shrink (`left`, `up`) the focused floating window |
-| `toggle` | Tile every floating window of the workspace the way it was last tiled (columns, stacks, widths; windows opened since go at the end), or put them back where they were on the canvas (windows tiled since go on free spots) |
+| `toggle` | Tile the workspace the way its canvas stands: columns left to right, windows above one another in the same column, each column as wide as its widest window (windows already tiled go at the end); or put the windows back where they were on the canvas (windows tiled since go on free spots) |
 | `spread` | Float every window of the workspace and scatter them in a loose random cloud around the focused one, which goes to the center: each window heads off in a random direction and stops at the first free spot, between `gap` and twice `gap` pixels from the others |
 
 `<dir>` is `left`, `right`, `up` or `down`.

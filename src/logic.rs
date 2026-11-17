@@ -451,35 +451,45 @@ pub fn arrivals(before: &[Window], now: &[Window]) -> Vec<Window> {
         .collect()
 }
 
-/// workspace → its last tiling, columns from the left
-pub type Tiling = BTreeMap<String, Vec<Column>>;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Column {
     pub windows: Vec<String>, // from the top
     pub width: f64,           // of the tiling width (see `Conn::tiling_width`)
 }
 
-/// The tiled windows of `workspace`, column by column.
-pub fn tiling(windows: &[Window], workspace: &str, tiling_width: i32) -> Vec<Column> {
-    let mut tiled: Vec<&Window> = windows
+/// The canvas of `workspace` as columns, left to right: a window joins the
+/// column before it when their bands overlap by more than half the narrower,
+/// and goes under the others in it. A column is as wide as its widest window.
+pub fn canvas_columns(windows: &[Window], workspace: &str, tiling_width: i32) -> Vec<Column> {
+    let mut shown: Vec<&Window> = windows
         .iter()
-        .filter(|w| !w.floating && w.workspace == workspace)
+        .filter(|w| w.floating && !w.minimized && w.workspace == workspace)
         .collect();
-    tiled.sort_by_key(|w| (w.column, w.row));
-    let mut columns: Vec<Column> = Vec::new();
-    for (i, w) in tiled.iter().enumerate() {
-        if i == 0 || tiled[i - 1].column != w.column {
-            // in 1/200ths: the pixel Umbriel adds to edge columns must not creep
-            let width = (200.0 * f64::from(w.w) / f64::from(tiling_width)).round() / 200.0;
-            columns.push(Column {
-                windows: Vec::new(),
-                width,
-            });
+    shown.sort_by_key(|w| w.x);
+    let mut bands: Vec<(i32, i32, Vec<&Window>)> = Vec::new();
+    for w in shown {
+        let (left, right) = (w.x, w.x + w.w);
+        match bands.last_mut() {
+            Some((l, r, column)) if 2 * (right.min(*r) - left.max(*l)) > w.w.min(*r - *l) => {
+                (*l, *r) = ((*l).min(left), (*r).max(right));
+                column.push(w);
+            }
+            _ => bands.push((left, right, vec![w])),
         }
-        columns.last_mut().unwrap().windows.push(w.id.clone());
     }
-    columns
+    bands
+        .into_iter()
+        .map(|(_, _, mut column)| {
+            column.sort_by_key(|w| w.y);
+            let widest = column.iter().map(|w| w.w).max().unwrap_or(0);
+            // in 1/200ths: Umbriel gives the edge columns a pixel more
+            let width = (200.0 * f64::from(widest) / f64::from(tiling_width)).round() / 200.0;
+            Column {
+                windows: column.iter().map(|w| w.id.clone()).collect(),
+                width: width.clamp(0.1, 1.0),
+            }
+        })
+        .collect()
 }
 
 /// Puts the just tiled windows of `workspace` back in `columns`, the
@@ -999,37 +1009,6 @@ mod tests {
     }
 
     #[test]
-    fn tiling_groups_columns_and_rows() {
-        let floating = Window {
-            floating: true,
-            ..tile("f", -1, -1, 900)
-        };
-        let elsewhere = Window {
-            workspace: "2".into(),
-            ..tile("e", 0, 0, 900)
-        };
-        let windows = [
-            tile("p", 1, 0, 1280),
-            tile("q", 0, 1, 640),
-            floating,
-            tile("r", 0, 0, 640),
-            elsewhere,
-        ];
-        let column = |ids: &[&str], width| Column {
-            windows: ids.iter().map(|id| id.to_string()).collect(),
-            width,
-        };
-        assert_eq!(
-            tiling(&windows, "1", 2560),
-            [column(&["r", "q"], 0.25), column(&["p"], 0.5)]
-        );
-        // Umbriel gives the edge columns a pixel more than their fraction: no creep
-        let edge = [tile("e", 0, 0, 1271), tile("f", 1, 0, 1272)];
-        let widths: Vec<f64> = tiling(&edge, "1", 2540).iter().map(|c| c.width).collect();
-        assert_eq!(widths, [0.5, 0.5]);
-    }
-
-    #[test]
     fn restore_rebuilds_columns_then_appends_new() {
         let columns = [
             Column {
@@ -1103,6 +1082,64 @@ mod tests {
             assert!(time < 2.0, "still {total:?} after 2 s");
         }
         assert_eq!(total, (1000, -333));
+    }
+
+    fn on_canvas(id: &str, x: i32, y: i32, w: i32) -> Window {
+        Window {
+            id: id.into(),
+            workspace: "1".into(),
+            floating: true,
+            x,
+            y,
+            w,
+            h: 600,
+            ..Window::default()
+        }
+    }
+
+    #[test]
+    fn canvas_columns_follow_the_canvas() {
+        let minimized = Window {
+            minimized: true,
+            ..on_canvas("e", 100, 0, 800)
+        };
+        let elsewhere = Window {
+            workspace: "2".into(),
+            ..on_canvas("g", 0, 0, 800)
+        };
+        let windows = [
+            on_canvas("d", 1800, 100, 600),
+            on_canvas("c", 950, 700, 700), // under b, mostly within its band
+            on_canvas("a", 0, 0, 800),
+            on_canvas("b", 900, 0, 800),
+            minimized,
+            tile("f", 0, 0, 900),
+            elsewhere,
+        ];
+        let columns = canvas_columns(&windows, "1", 2540);
+        let ids: Vec<Vec<&str>> = columns
+            .iter()
+            .map(|c| c.windows.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(ids, [vec!["a"], vec!["b", "c"], vec!["d"]]);
+        let widths: Vec<f64> = columns.iter().map(|c| c.width).collect();
+        assert_eq!(widths, [0.315, 0.315, 0.235], "widest window, in 1/200ths");
+    }
+
+    #[test]
+    fn canvas_columns_stack_only_on_more_than_half_overlap() {
+        let windows = [on_canvas("x", 0, 0, 1000), on_canvas("y", 700, 700, 1000)];
+        assert_eq!(
+            canvas_columns(&windows, "1", 2540).len(),
+            2,
+            "300 px of 1000"
+        );
+        let windows = [on_canvas("x", 0, 0, 1000), on_canvas("y", 400, 700, 1000)];
+        assert_eq!(
+            canvas_columns(&windows, "1", 2540).len(),
+            1,
+            "600 px of 1000"
+        );
     }
 
     #[test]

@@ -1,13 +1,11 @@
-use crate::logic::{self, Action, Dir, Rng, Tiling, Window};
+use crate::logic::{self, Action, Dir, Rng, Window};
 use crate::umbriel::{runtime_path, Conn};
 use std::fs::{self, File, TryLockError};
 use std::io;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LOCK_FILE: &str = "floating_tile_toggle.lock"; // in $XDG_RUNTIME_DIR
 const STATE_FILE: &str = "floating_tile_state.json";
-const TILING_FILE: &str = "infinite-desktop-tiling.json";
 
 /// `navigate`, `move`, `move-tiled` or `resize`.
 pub fn with_dir(cmd: &str, dir: Dir, step: i32) -> io::Result<()> {
@@ -31,7 +29,7 @@ pub fn with_dir(cmd: &str, dir: Dir, step: i32) -> io::Result<()> {
 }
 
 /// Floats the workspace back to its canvas, the windows tiled since put on
-/// free spots around the others; or tiles it back the way it last was.
+/// free spots around the others; or tiles it the way its canvas stands.
 pub fn toggle(gap: i32) -> io::Result<()> {
     let lock = File::create(runtime_path(LOCK_FILE)?)?;
     match lock.try_lock() {
@@ -53,17 +51,26 @@ pub fn toggle(gap: i32) -> io::Result<()> {
     let floating = windows
         .iter()
         .any(|w| w.floating && w.workspace == workspace);
-    if positions.is_some() || !floating {
-        remember_tiling(&mut conn, &workspace, &windows).unwrap_or_else(tiling_error);
-    }
+    // to the tiling: columns the way the canvas stands now
+    let columns = if positions.is_none() && floating {
+        logic::canvas_columns(&windows, &workspace, conn.tiling_width()?)
+    } else {
+        Vec::new()
+    };
     let mut actions = logic::toggle(&mut saved, &workspace, &windows);
     if saved != before {
         fs::write(&state, serde_json::to_string_pretty(&saved)?)?;
     }
     let Some(positions) = positions else {
         conn.send(&actions)?;
-        if floating {
-            restore_tiling(&mut conn, &workspace, focused.as_deref()).unwrap_or_else(tiling_error);
+        if !columns.is_empty() {
+            let windows = conn.windows()?; // tiled now
+            conn.send(&logic::restore(
+                &columns,
+                &windows,
+                &workspace,
+                focused.as_deref(),
+            ))?;
         }
         return Ok(());
     };
@@ -89,37 +96,6 @@ pub fn toggle(gap: i32) -> io::Result<()> {
     ))
 }
 
-/// Keeps how `workspace` is tiled now, for `toggle` to tile it back so.
-fn remember_tiling(conn: &mut Conn, workspace: &str, windows: &[Window]) -> io::Result<()> {
-    let columns = logic::tiling(windows, workspace, conn.tiling_width()?);
-    if columns.is_empty() {
-        return Ok(());
-    }
-    let path = runtime_path(TILING_FILE)?;
-    let mut tiling = load_tiling(&path);
-    tiling.insert(workspace.to_string(), columns);
-    fs::write(path, serde_json::to_string(&tiling)?)
-}
-
-/// Puts the windows just tiled back in the columns kept for `workspace`.
-fn restore_tiling(conn: &mut Conn, workspace: &str, focused: Option<&str>) -> io::Result<()> {
-    let Some(columns) = load_tiling(&runtime_path(TILING_FILE)?).remove(workspace) else {
-        return Ok(());
-    };
-    let windows = conn.windows()?;
-    conn.send(&logic::restore(&columns, &windows, workspace, focused))
-}
-
-/// The tiling memory is a bonus: toggling and spreading go on without it.
-fn tiling_error(e: io::Error) {
-    eprintln!("infinite-desktop: tiling: {e}");
-}
-
-fn load_tiling(path: &Path) -> Tiling {
-    let text = fs::read_to_string(path).unwrap_or_default();
-    serde_json::from_str(&text).unwrap_or_default()
-}
-
 /// Floats every window of the workspace and lays them out around the focused one.
 pub fn spread(gap: i32) -> io::Result<()> {
     let mut conn = Conn::open()?;
@@ -129,7 +105,6 @@ pub fn spread(gap: i32) -> io::Result<()> {
     let workspace = conn.active_workspace()?;
     let mut windows = conn.windows()?;
     windows.retain(|w| w.workspace == workspace);
-    remember_tiling(&mut conn, &workspace, &windows).unwrap_or_else(tiling_error);
     let tiled: Vec<Action> = windows
         .iter()
         .filter(|w| !w.floating)
