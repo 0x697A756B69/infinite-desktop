@@ -1,9 +1,10 @@
+use crate::commands::clock_rng;
 use crate::input::{self, Kind, Modifier, BTN_LEFT, EV_KEY, EV_REL, REL_WHEEL, REL_X, REL_Y};
 use crate::input::{
     KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
     KEY_RIGHTMETA, KEY_RIGHTSHIFT,
 };
-use crate::logic::{self, Action};
+use crate::logic::{self, Action, Window};
 use crate::overlay::Overlay;
 use crate::umbriel::{runtime_path, Conn};
 use std::collections::{HashMap, HashSet};
@@ -21,7 +22,12 @@ const MAX_FRAME: Duration = Duration::from_millis(50); // a stall must not jump
 const SETTLE: Duration = Duration::from_millis(200); // udev sets mode, group, ACL in steps
 const INVERT_FILE: &str = "infinite-desktop-state"; // in $XDG_RUNTIME_DIR
 
-type Event = (Kind, u16, u16, i32);
+/// What wakes the main thread: an input event, or a window opened on the
+/// canvas that the camera should glide to.
+enum Msg {
+    Input(Kind, u16, u16, i32),
+    Track(String),
+}
 /// A copy of each open mouse, to grab it during a pan.
 type Mice = Arc<Mutex<HashMap<PathBuf, File>>>;
 
@@ -77,32 +83,104 @@ impl Mods {
     }
 }
 
-pub fn run(speed: f64, pan: &[Modifier]) -> io::Result<()> {
+pub fn run(speed: f64, pan: &[Modifier], gap: i32) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     let watch = input::watch(Path::new("/dev/input"))?;
     restore_animation(); // in case the daemon died mid-pan
     let mice = Mice::default();
     let copies = mice.clone();
+    let windows = tx.clone();
     thread::spawn(move || scanner(watch, tx, copies));
+    thread::spawn(move || watch_windows(&windows, gap));
     let mut mods = Mods::new(pan);
-    for (kind, ty, code, value) in rx.iter() {
-        let idle = !mods.active();
-        mods.apply(kind, ty, code, value);
-        if idle && mods.active() {
-            if let Err(e) = gesture(&rx, &mut mods, &mice, speed) {
-                eprintln!("infinite-desktop: {e}");
-                restore_animation();
+    let mut track = None; // a window to glide to, once the gesture is over
+    loop {
+        match track
+            .take()
+            .map_or_else(|| rx.recv(), |id| Ok(Msg::Track(id)))
+        {
+            Ok(Msg::Input(kind, ty, code, value)) => {
+                let idle = !mods.active();
+                mods.apply(kind, ty, code, value);
+                if !idle || !mods.active() {
+                    continue;
+                }
             }
-            grab(&mice, false); // even when the gesture failed mid-pan
+            Ok(Msg::Track(id)) => {
+                if let Err(e) = glide_to(&rx, &mut mods, &id, &mut track) {
+                    eprintln!("infinite-desktop: {e}");
+                    restore_animation();
+                }
+                if !mods.active() {
+                    continue; // a gesture cut the glide short: it starts below
+                }
+            }
+            Err(_) => return Err(io::Error::other("input scanner stopped")),
         }
+        if let Err(e) = gesture(&rx, &mut mods, &mice, speed, &mut track) {
+            eprintln!("infinite-desktop: {e}");
+            restore_animation();
+        }
+        grab(&mice, false); // even when the gesture failed mid-pan
     }
-    Err(io::Error::other("input scanner stopped"))
+}
+
+/// Glides the canvas until window `id` is in the middle of the screen, or
+/// until a gesture starts or another window wants the camera.
+fn glide_to(
+    rx: &Receiver<Msg>,
+    mods: &mut Mods,
+    id: &str,
+    track: &mut Option<String>,
+) -> io::Result<()> {
+    let c = &mut Conn::open()?;
+    let Some(w) = c.windows()?.into_iter().find(|w| w.id == id) else {
+        return Ok(()); // closed already
+    };
+    let (cx, cy) = c.screen()?.center();
+    let (dx, dy) = (cx - w.x - w.w / 2, cy - w.y - w.h / 2);
+    let mut glide = logic::Glide::new(f64::from(dx), f64::from(dy));
+    let frame = c.frame()?;
+    c.animate("windows_move", false)?;
+    let (mut last, mut next) = (Instant::now(), Instant::now() + frame);
+    while !glide.done() {
+        match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(Msg::Input(kind, ty, code, value)) => {
+                mods.apply(kind, ty, code, value);
+                if mods.active() {
+                    break;
+                }
+                continue;
+            }
+            Ok(Msg::Track(other)) => {
+                *track = Some(other); // the newest window wins
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => next = (next + frame).max(Instant::now()),
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if c.active_workspace()? != w.workspace {
+            break; // the user went elsewhere: those windows stay put
+        }
+        let dt = (Instant::now() - last).min(MAX_FRAME);
+        last = Instant::now();
+        let (dx, dy) = glide.step(dt.as_secs_f64());
+        let moves = shift(c, None, dx, dy)?;
+        logged(c.send(&moves))?;
+    }
+    c.animate("windows_move", true)
 }
 
 /// Runs frames until Super+Alt and Super+click are released and the pan has
 /// glided to a stop, on a fresh connection: one kept across gestures dies when
-/// Umbriel restarts.
-fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io::Result<()> {
+/// Umbriel restarts. A window that wants the camera meanwhile waits in `track`.
+fn gesture(
+    rx: &Receiver<Msg>,
+    mods: &mut Mods,
+    mice: &Mice,
+    speed: f64,
+    track: &mut Option<String>,
+) -> io::Result<()> {
     let c = &mut Conn::open()?;
     let inverted = runtime_path(INVERT_FILE)
         .and_then(fs::read_to_string)
@@ -125,7 +203,11 @@ fn gesture(rx: &Receiver<Event>, mods: &mut Mods, mice: &Mice, speed: f64) -> io
             grab(mice, want);
         }
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok((kind, ty, code, value)) => {
+            Ok(Msg::Track(id)) => {
+                *track = Some(id);
+                continue;
+            }
+            Ok(Msg::Input(kind, ty, code, value)) => {
                 mods.apply(kind, ty, code, value);
                 if kind == Kind::Mouse && ty == EV_REL && (code == REL_X || code == REL_Y) {
                     let i = usize::from(code);
@@ -310,9 +392,69 @@ fn logged<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+/// Floats each window opened tiled on a canvas onto a free spot, and asks
+/// the main thread to glide to it when it is on the active workspace.
+/// Listens again after 1 s, 2, 4… up to 30 s if Umbriel goes away.
+fn watch_windows(tx: &Sender<Msg>, gap: i32) {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        if let Err(e) = follow_windows(tx, gap, &mut wait) {
+            eprintln!("infinite-desktop: windows: {e}");
+        }
+        thread::sleep(wait);
+        wait = (wait * 2).min(Duration::from_secs(30));
+    }
+}
+
+fn follow_windows(tx: &Sender<Msg>, gap: i32, wait: &mut Duration) -> io::Result<()> {
+    let mut watch = Conn::watch()?;
+    let mut before = watch.next_windows()?; // already there: left alone
+    *wait = Duration::from_secs(1);
+    loop {
+        let mut now = watch.next_windows()?;
+        for w in logic::arrivals(&before, &now) {
+            match land(&w, gap) {
+                Ok(true) => tx
+                    .send(Msg::Track(w.id.clone()))
+                    .map_err(io::Error::other)?,
+                Ok(false) => {}
+                Err(e) => eprintln!("infinite-desktop: {}: {e}", w.app_id),
+            }
+            // floated now: a window opening right after it still finds a canvas
+            if let Some(landed) = now.iter_mut().find(|n| n.id == w.id) {
+                landed.floating = true;
+            }
+        }
+        before = now;
+    }
+}
+
+/// Floats `w` onto a free spot of its canvas, and focuses it if its
+/// workspace is the active one: then the camera should come to it.
+fn land(w: &Window, gap: i32) -> io::Result<bool> {
+    let c = &mut Conn::open()?;
+    c.send(&[logic::toggle_floating(w)])?;
+    let mut windows = c.windows()?; // its floating size
+    windows.retain(|o| o.workspace == w.workspace);
+    let Some(i) = windows.iter().position(|o| o.id == w.id) else {
+        return Ok(false); // closed already
+    };
+    let new = windows.swap_remove(i);
+    let center = c.screen()?.center();
+    let mut actions = logic::place_new(&[new], &windows, center, gap, &mut clock_rng());
+    let active = c.active_workspace()? == w.workspace;
+    if active {
+        actions.push(Action::Focus {
+            window: w.id.clone(),
+        });
+    }
+    c.send(&actions)?;
+    Ok(active)
+}
+
 /// Starts a reader per new device, or per device whose reader has stopped,
 /// then sleeps until /dev/input changes.
-fn scanner(mut watch: File, tx: Sender<Event>, mice: Mice) {
+fn scanner(mut watch: File, tx: Sender<Msg>, mice: Mice) {
     let mut readers: HashMap<PathBuf, JoinHandle<()>> = HashMap::new();
     let mut failed = HashSet::new(); // open errors already logged
     loop {
@@ -350,12 +492,12 @@ fn scanner(mut watch: File, tx: Sender<Event>, mice: Mice) {
     }
 }
 
-fn read(mut file: File, kind: Kind, tx: Sender<Event>) {
+fn read(mut file: File, kind: Kind, tx: Sender<Msg>) {
     let mut buf = [0; 24];
     while file.read_exact(&mut buf).is_ok() {
         let (ty, code, value) = input::parse_event(&buf);
         // skip EV_SYN and the rest: the main thread only wakes for what it uses
-        if (ty == EV_KEY || ty == EV_REL) && tx.send((kind, ty, code, value)).is_err() {
+        if (ty == EV_KEY || ty == EV_REL) && tx.send(Msg::Input(kind, ty, code, value)).is_err() {
             return;
         }
     }

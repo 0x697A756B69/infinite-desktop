@@ -16,12 +16,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
-        ["daemon"] => config::load().and_then(|c| daemon::run(c.speed, &c.pan)),
+        ["daemon"] => config::load().and_then(|c| daemon::run(c.speed, &c.pan, c.gap)),
         ["daemon", speed] => match speed.parse() {
-            Ok(speed) => config::load().and_then(|c| daemon::run(speed, &c.pan)),
+            Ok(speed) => config::load().and_then(|c| daemon::run(speed, &c.pan, c.gap)),
             Err(_) => return usage(),
         },
-        ["toggle"] => commands::toggle(),
+        ["toggle"] => config::load().and_then(|c| commands::toggle(c.gap)),
         ["spread"] => config::load().and_then(|c| commands::spread(c.gap)),
         [cmd @ ("navigate" | "move" | "move-tiled" | "resize"), dir] => match dir.parse() {
             Ok(dir) => config::load().and_then(|c| commands::with_dir(cmd, dir, c.step)),

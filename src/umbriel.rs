@@ -63,7 +63,18 @@ struct Workspace {
 }
 
 impl Conn {
+    /// A connection for requests; subscribed to something, else Umbriel
+    /// would close it after the first answer.
     pub fn open() -> io::Result<Conn> {
+        Conn::subscribed("submap")
+    }
+
+    /// A connection that hears of every change to the windows: `next_windows`.
+    pub fn watch() -> io::Result<Conn> {
+        Conn::subscribed("windows")
+    }
+
+    fn subscribed(event: &str) -> io::Result<Conn> {
         let path = match env::var_os("UMBRIEL_SOCKET") {
             Some(path) => PathBuf::from(path),
             None => {
@@ -73,13 +84,19 @@ impl Conn {
             }
         };
         let mut conn = Conn::from_stream(UnixStream::connect(&path)?)?;
-        // a subscribed connection stays open for several requests
-        writeln!(
-            conn.writer,
-            "{}",
-            json!({"cmd": "subscribe", "events": ["submap"]})
-        )?;
+        let request = json!({"cmd": "subscribe", "events": [event]});
+        writeln!(conn.writer, "{request}")?;
         Ok(conn)
+    }
+
+    /// Every window, at the next change to any of them. Blocks till then.
+    pub fn next_windows(&mut self) -> io::Result<Vec<Window>> {
+        loop {
+            let mut message = self.message()?;
+            if message["event"] == "windows" {
+                return Ok(serde_json::from_value(message["data"].take())?);
+            }
+        }
     }
 
     fn from_stream(stream: UnixStream) -> io::Result<Conn> {
@@ -89,17 +106,22 @@ impl Conn {
         })
     }
 
+    /// Next line from Umbriel.
+    fn message(&mut self) -> io::Result<Value> {
+        let mut line = String::new();
+        if self.reader.read_line(&mut line)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "umbriel closed the connection",
+            ));
+        }
+        Ok(serde_json::from_str(&line)?)
+    }
+
     /// Next `ok` value, skipping events.
     fn reply(&mut self) -> io::Result<Value> {
         loop {
-            let mut line = String::new();
-            if self.reader.read_line(&mut line)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "umbriel closed the connection",
-                ));
-            }
-            let mut reply: Value = serde_json::from_str(&line)?;
+            let mut reply = self.message()?;
             if let Some(err) = reply.get("err") {
                 return Err(io::Error::other(
                     err.as_str().unwrap_or_default().to_string(),
@@ -149,6 +171,16 @@ impl Conn {
             .map_or(60_000, |m| m.refresh_mhz)
             .clamp(30_000, 500_000);
         Ok(Duration::from_secs_f64(1000.0 / f64::from(mhz)))
+    }
+
+    /// How wide a column of the focused screen would be at a fraction of 1: the
+    /// usable width less the tiling gaps (measured: four of them).
+    pub fn tiling_width(&mut self) -> io::Result<i32> {
+        let width = self.focused_output()?.usable_area.width;
+        let request = json!({"cmd": "config-get", "args": ["layout.gap"]});
+        writeln!(self.writer, "{request}")?;
+        let gap = self.reply()?["value"].as_i64().unwrap_or(0);
+        Ok(width - 4 * gap as i32)
     }
 
     pub fn screen(&mut self) -> io::Result<Screen> {
@@ -225,6 +257,11 @@ fn to_json(action: &Action, area: &Area) -> Value {
             json!({"action": "window-toggle-floating", "window": window})
         }
         Action::ShowDesktop => json!({"action": "workspace-toggle-show-desktop"}),
+        Action::ColumnMoveToLast => json!({"action": "column-move-to-last"}),
+        Action::ConsumeLeft => json!({"action": "window-consume-left"}),
+        Action::SetWidth { fraction } => {
+            json!({"action": "window-set-primary-extent", "fraction": fraction})
+        }
     };
     json["cmd"] = "action".into();
     json
@@ -304,6 +341,18 @@ mod tests {
                 Action::ShowDesktop,
                 json!({"cmd": "action", "action": "workspace-toggle-show-desktop"}),
             ),
+            (
+                Action::ColumnMoveToLast,
+                json!({"cmd": "action", "action": "column-move-to-last"}),
+            ),
+            (
+                Action::ConsumeLeft,
+                json!({"cmd": "action", "action": "window-consume-left"}),
+            ),
+            (
+                Action::SetWidth { fraction: 0.5 },
+                json!({"cmd": "action", "action": "window-set-primary-extent", "fraction": 0.5}),
+            ),
         ];
         for (action, expected) in cases {
             let area = Area {
@@ -367,8 +416,28 @@ mod tests {
     }
 
     #[test]
+    fn next_windows_skips_other_events() {
+        let window = r#"{"id":"a","x":1,"y":2,"w":3,"h":4,"floating":false,"workspace":"DP-3:1","app_id":"kitty","title":"~","column":0,"row":0,"parent":"","fullscreen":false,"minimized":false}"#;
+        let (mut conn, _server) = pair(&format!(
+            "{{\"ok\":null}}\n{{\"event\":\"submap\",\"data\":\"\"}}\n{{\"event\":\"windows\",\"data\":[{window}]}}\n"
+        ));
+        let windows = conn.next_windows().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!((windows[0].id.as_str(), windows[0].column), ("a", 0));
+    }
+
+    #[test]
+    fn tiling_width_leaves_out_the_gaps() {
+        // measured: a column set to a fraction f is f × (usable width − 4 gaps) wide
+        let output = r#"{"ok":[{"name":"DP-3","scale":1.0,"focused":true,"position":{"x":0,"y":0},"logical_size":{"height":1440,"width":2560},"usable_area":{"height":1413,"width":2560,"x":0,"y":27}}]}"#;
+        let gap = r#"{"ok":{"override":false,"value":5}}"#;
+        let (mut conn, _server) = pair(&format!("{output}\n{gap}\n"));
+        assert_eq!(conn.tiling_width().unwrap(), 2540);
+    }
+
+    #[test]
     fn state_parses_umbriel_json() {
-        let window = r#"{"active":true,"app_id":"vesktop","column":-1,"floating":true,"focused":true,"h":1401,"id":"60be","output":"DP-3","pid":1830,"title":"Discord","w":1270,"workspace":"DP-3:1","x":645,"y":20}"#;
+        let window = r#"{"active":true,"app_id":"vesktop","column":-1,"row":-1,"parent":"","fullscreen":false,"minimized":false,"floating":true,"focused":true,"h":1401,"id":"60be","output":"DP-3","pid":1830,"title":"Discord","w":1270,"workspace":"DP-3:1","x":645,"y":20}"#;
         let outputs = r#"{"ok":[{"focused":false,"position":{"x":2560,"y":0},"logical_size":{"height":1080,"width":1920},"usable_area":{"height":1080,"width":1920,"x":2560,"y":0}},{"focused":true,"name":"DP-3","position":{"x":0,"y":0},"logical_size":{"height":1440,"width":2560},"usable_area":{"height":1413,"width":2560,"x":0,"y":27}}]}"#;
         let workspaces = r#"{"ok":[{"focused":false,"id":"DP-3:2"},{"active":true,"focused":true,"id":"DP-3:1","layout":"scrolling"}]}"#;
         let (mut conn, _server) = pair(&format!("{{\"ok\":[{window}]}}\n{{\"ok\":{window}}}\n{{\"ok\":null}}\n{outputs}\n{workspaces}\n"));
@@ -382,6 +451,9 @@ mod tests {
             workspace: "DP-3:1".into(),
             app_id: "vesktop".into(),
             title: "Discord".into(),
+            column: -1,
+            row: -1,
+            ..Window::default()
         };
         assert_eq!(conn.windows().unwrap(), vec![expected.clone()]);
         assert_eq!(conn.focused_window().unwrap(), Some(expected));

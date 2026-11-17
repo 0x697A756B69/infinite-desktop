@@ -10,6 +10,7 @@ A small daemon watches your keyboards and mice and moves the floating windows of
 
 - **Super+Alt + mouse**: pan the whole canvas. It moves like a game camera: the canvas eases after the mouse and glides on a little when you let go. While panning, the mouse belongs to the daemon, so Umbriel sees no clicks or motion.
 - **Super+Alt + wheel**: zoom out to see more of the canvas, down to a quarter. Each window is shown as a snapshot, scaled by Umbriel around the screen center, over your wallpaper (the real windows hide meanwhile); panning still works, faster the further out you are. Letting go of the keys zooms back in where you panned to.
+- **New windows on a canvas**: when every window of a workspace floats, an app that opens there tiled is floated onto a free spot of the canvas, and the canvas glides to bring it to the middle of the screen. Dialogs and fullscreen windows are left alone.
 - **Super+click drag**: Umbriel moves the window. When it reaches a screen edge, the rest of the canvas is pushed the other way.
 
 The rest are one-shot commands, meant to be bound to keys in Umbriel:
@@ -20,7 +21,7 @@ The rest are one-shot commands, meant to be bound to keys in Umbriel:
 | `move <dir>` | Move the focused floating window; at the screen edge the canvas scrolls instead |
 | `move-tiled <dir>` | Same for a floating window, Umbriel's own move for a tiled one |
 | `resize <dir>` | Grow (`right`, `down`) or shrink (`left`, `up`) the focused floating window |
-| `toggle` | Tile every floating window of the workspace, or put them back where they were |
+| `toggle` | Tile every floating window of the workspace the way it was last tiled (columns, stacks, widths; windows opened since go at the end), or put them back where they were on the canvas (windows tiled since go on free spots) |
 | `spread` | Float every window of the workspace and scatter them in a loose random cloud around the focused one, which goes to the center: each window heads off in a random direction and stops at the first free spot, between `gap` and twice `gap` pixels from the others |
 
 `<dir>` is `left`, `right`, `up` or `down`.
@@ -77,7 +78,7 @@ Everything is optional. `~/.config/infinite-desktop/config.json` (or under `$XDG
 
 - `speed`: pan speed, used when the daemon gets no argument. Default `1.0`.
 - `step`: pixels per `move` or `resize`. Default `90`.
-- `gap`: smallest space between windows laid out by `spread`, from 0 to 1000; each window gets up to twice that. Default `30`.
+- `gap`: smallest space between windows laid out by `spread`, `toggle` and new windows on a canvas, from 0 to 1000; each window gets up to twice that. Default `30`.
 - `pan`: keys held together to pan, among `super`, `alt`, `ctrl` and `shift`. It needs at least one key besides `super`, since Super alone is the drag. Default `["super", "alt"]`.
 
 An unknown key or a bad value is reported with the file name, and the command stops.

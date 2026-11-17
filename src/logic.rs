@@ -21,7 +21,7 @@ const PROTECTED_APPS: [&str; 10] = [
     "microsoft-edge",
 ];
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 pub struct Window {
     pub id: String,
     pub x: i32,
@@ -32,6 +32,17 @@ pub struct Window {
     pub workspace: String,
     pub app_id: String,
     pub title: String,
+    // the parity cases come without these
+    #[serde(default)]
+    pub column: i32, // in the tiling, from the left; -1 when floating
+    #[serde(default)]
+    pub row: i32, // in its column, from the top
+    #[serde(default)]
+    pub parent: String, // set for a dialog
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default)]
+    pub minimized: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +64,12 @@ pub struct Screen {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+}
+
+impl Screen {
+    pub fn center(self) -> (i32, i32) {
+        (self.x + self.w / 2, self.y + self.h / 2)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -88,7 +105,10 @@ pub enum Action {
     FocusDir { dir: Dir },
     MoveTiled { dir: Dir },
     ToggleFloating { window: String },
-    ShowDesktop, // hides the floating windows of the workspace, or gives them back
+    ShowDesktop,      // hides the floating windows of the workspace, or gives them back
+    ColumnMoveToLast, // the focused column
+    ConsumeLeft,      // stacks the focused window into the column on its left
+    SetWidth { fraction: f64 }, // of the focused column, of the tiling width
 }
 
 pub fn resize(active: &Window, dir: Dir, step: i32) -> Option<Action> {
@@ -161,7 +181,7 @@ pub fn navigate(
     if floating.len() == 1 {
         return vec![];
     }
-    let (cx, cy) = (screen.x + screen.w / 2, screen.y + screen.h / 2);
+    let (cx, cy) = screen.center();
     let near_center = floating.iter().any(|w| {
         let (wx, wy) = center(w);
         (wx - cx).abs() < NEAR_CENTER && (wy - cy).abs() < NEAR_CENTER
@@ -279,10 +299,7 @@ const MARCH: i32 = 10;
 const TRIES: usize = 6;
 
 /// Lays the windows out in a loose cloud around `center`: the focused one in
-/// the middle, then each of `others` in turn heads off in a few random
-/// directions and keeps the one where it stops nearest, at the first spot
-/// that leaves its own random gap, between `gap` and twice `gap`, to every
-/// window already placed.
+/// the middle, then each of `others` in turn on a `free_spot`.
 pub fn spread(
     focused: &Window,
     others: &[Window],
@@ -291,39 +308,80 @@ pub fn spread(
     rng: &mut Rng,
 ) -> Vec<Action> {
     let (cx, cy) = center;
-    let mut placed = vec![(focused, cx - focused.w / 2, cy - focused.h / 2)];
+    let mut placed = vec![[cx - focused.w / 2, cy - focused.h / 2, focused.w, focused.h]];
     for w in others {
-        let room = gap + (rng.unit() * f64::from(gap)) as i32;
-        let free = |x: i32, y: i32| {
-            placed.iter().all(|&(p, px, py)| {
-                x + w.w + room <= px
-                    || px + p.w + room <= x
-                    || y + w.h + room <= py
-                    || py + p.h + room <= y
-            })
-        };
-        let (_, x, y) = (0..TRIES)
-            .map(|_| {
-                let (sin, cos) = (rng.unit() * std::f64::consts::TAU).sin_cos();
-                (0..)
-                    .map(|k| k * MARCH)
-                    .map(|r| {
-                        let (x, y) = (f64::from(r) * cos, f64::from(r) * sin);
-                        (r, cx - w.w / 2 + x as i32, cy - w.h / 2 + y as i32)
-                    })
-                    .find(|&(_, x, y)| free(x, y)) // far enough is always free
-                    .unwrap()
-            })
-            .min_by_key(|&(r, _, _)| r)
-            .unwrap();
-        placed.push((w, x, y));
+        let (x, y) = free_spot(w, &placed, center, gap, rng);
+        placed.push([x, y, w.w, w.h]);
     }
-    placed
-        .into_iter()
-        .map(|(w, x, y)| Action::MoveTo {
+    std::iter::once(focused)
+        .chain(others)
+        .zip(placed)
+        .map(|(w, [x, y, _, _])| Action::MoveTo {
             window: w.id.clone(),
             x,
             y,
+        })
+        .collect()
+}
+
+/// Where to put `w` among the `placed` rectangles (`[x, y, w, h]`): it heads
+/// off from `center` in a few random directions and keeps the one where it
+/// stops nearest, at the first spot that leaves its own random gap, between
+/// `gap` and twice `gap`, to every rectangle. Its top left corner.
+pub fn free_spot(
+    w: &Window,
+    placed: &[[i32; 4]],
+    center: (i32, i32),
+    gap: i32,
+    rng: &mut Rng,
+) -> (i32, i32) {
+    let (cx, cy) = center;
+    let room = gap + (rng.unit() * f64::from(gap)) as i32;
+    let free = |x: i32, y: i32| {
+        placed.iter().all(|&[px, py, pw, ph]| {
+            x + w.w + room <= px
+                || px + pw + room <= x
+                || y + w.h + room <= py
+                || py + ph + room <= y
+        })
+    };
+    let (_, x, y) = (0..TRIES)
+        .map(|_| {
+            let (sin, cos) = (rng.unit() * std::f64::consts::TAU).sin_cos();
+            (0..)
+                .map(|k| k * MARCH)
+                .map(|r| {
+                    let (x, y) = (f64::from(r) * cos, f64::from(r) * sin);
+                    (r, cx - w.w / 2 + x as i32, cy - w.h / 2 + y as i32)
+                })
+                .find(|&(_, x, y)| free(x, y)) // far enough is always free
+                .unwrap()
+        })
+        .min_by_key(|&(r, _, _)| r)
+        .unwrap();
+    (x, y)
+}
+
+/// Puts each of `new` on a `free_spot` among the floating windows of
+/// `others` and the new ones already placed.
+pub fn place_new(
+    new: &[Window],
+    others: &[Window],
+    center: (i32, i32),
+    gap: i32,
+    rng: &mut Rng,
+) -> Vec<Action> {
+    let shown = others.iter().filter(|w| w.floating && !w.minimized);
+    let mut placed: Vec<[i32; 4]> = shown.map(|w| [w.x, w.y, w.w, w.h]).collect();
+    new.iter()
+        .map(|w| {
+            let (x, y) = free_spot(w, &placed, center, gap, rng);
+            placed.push([x, y, w.w, w.h]);
+            Action::MoveTo {
+                window: w.id.clone(),
+                x,
+                y,
+            }
         })
         .collect()
 }
@@ -371,6 +429,131 @@ pub fn ease(from: f64, to: f64, dt: f64) -> f64 {
         to
     } else {
         scale
+    }
+}
+
+/// The windows of `now` that just opened tiled on a canvas: a workspace that,
+/// in `before`, had windows, all of them floating or minimized. Dialogs and
+/// fullscreen windows are left alone.
+pub fn arrivals(before: &[Window], now: &[Window]) -> Vec<Window> {
+    let canvas = |workspace: &str| {
+        let mut shown = before
+            .iter()
+            .filter(|w| w.workspace == workspace && !w.minimized)
+            .peekable();
+        shown.peek().is_some() && shown.all(|w| w.floating)
+    };
+    now.iter()
+        .filter(|w| !before.iter().any(|b| b.id == w.id))
+        .filter(|w| !w.floating && w.parent.is_empty() && !w.fullscreen)
+        .filter(|w| canvas(&w.workspace))
+        .cloned()
+        .collect()
+}
+
+/// workspace → its last tiling, columns from the left
+pub type Tiling = BTreeMap<String, Vec<Column>>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Column {
+    pub windows: Vec<String>, // from the top
+    pub width: f64,           // of the tiling width (see `Conn::tiling_width`)
+}
+
+/// The tiled windows of `workspace`, column by column.
+pub fn tiling(windows: &[Window], workspace: &str, tiling_width: i32) -> Vec<Column> {
+    let mut tiled: Vec<&Window> = windows
+        .iter()
+        .filter(|w| !w.floating && w.workspace == workspace)
+        .collect();
+    tiled.sort_by_key(|w| (w.column, w.row));
+    let mut columns: Vec<Column> = Vec::new();
+    for (i, w) in tiled.iter().enumerate() {
+        if i == 0 || tiled[i - 1].column != w.column {
+            // in 1/200ths: the pixel Umbriel adds to edge columns must not creep
+            let width = (200.0 * f64::from(w.w) / f64::from(tiling_width)).round() / 200.0;
+            columns.push(Column {
+                windows: Vec::new(),
+                width,
+            });
+        }
+        columns.last_mut().unwrap().windows.push(w.id.clone());
+    }
+    columns
+}
+
+/// Puts the just tiled windows of `workspace` back in `columns`, the
+/// windows it does not know at the end. Umbriel only rearranges the focused
+/// window, hence a focus before each move.
+pub fn restore(
+    columns: &[Column],
+    windows: &[Window],
+    workspace: &str,
+    focused: Option<&str>,
+) -> Vec<Action> {
+    let here: Vec<&Window> = windows
+        .iter()
+        .filter(|w| w.workspace == workspace)
+        .collect();
+    let open = |id: &String| here.iter().any(|w| w.id == *id);
+    let focus = |id: &str| Action::Focus { window: id.into() };
+    let mut actions = Vec::new();
+    for column in columns {
+        let mut ids = column.windows.iter().filter(|id| open(id));
+        if let Some(first) = ids.next() {
+            actions.extend([focus(first), Action::ColumnMoveToLast]);
+            actions.push(Action::SetWidth {
+                fraction: column.width,
+            });
+        }
+        for id in ids {
+            actions.extend([focus(id), Action::ColumnMoveToLast, Action::ConsumeLeft]);
+        }
+    }
+    let known = |w: &&&Window| columns.iter().any(|c| c.windows.contains(&w.id));
+    for w in here.iter().filter(|w| !known(w)) {
+        actions.extend([focus(&w.id), Action::ColumnMoveToLast]);
+    }
+    actions.extend(focused.map(focus));
+    actions
+}
+
+/// Glides the canvas by a set distance, like the zoom: 63 % of what is left
+/// every `ZOOM_EASE` seconds, in whole pixels with the fractions carried.
+pub struct Glide {
+    target: [f64; 2],
+    pos: [f64; 2],
+    sent: [f64; 2],
+}
+
+impl Glide {
+    pub fn new(dx: f64, dy: f64) -> Glide {
+        Glide {
+            target: [dx, dy],
+            pos: [0.0; 2],
+            sent: [0.0; 2],
+        }
+    }
+
+    /// The whole pixels to move by in a frame of `dt` seconds.
+    pub fn step(&mut self, dt: f64) -> (i32, i32) {
+        let near = (0..2).all(|i| (self.target[i] - self.pos[i]).abs() < 0.5);
+        for i in 0..2 {
+            self.pos[i] = if near {
+                self.target[i]
+            } else {
+                self.pos[i] + (self.target[i] - self.pos[i]) * (1.0 - (-dt / ZOOM_EASE).exp())
+            };
+        }
+        let want = self.pos.map(f64::round);
+        let moved = (want[0] - self.sent[0], want[1] - self.sent[1]);
+        self.sent = want;
+        (moved.0 as i32, moved.1 as i32)
+    }
+
+    /// The whole distance sent.
+    pub fn done(&self) -> bool {
+        self.sent == self.target.map(f64::round)
     }
 }
 
@@ -727,6 +910,199 @@ mod tests {
             spread_rects(&a, &others, 30, 1),
             spread_rects(&a, &others, 30, 2)
         );
+    }
+
+    #[test]
+    fn free_spot_avoids_every_rect() {
+        let placed = [
+            [0, 0, 800, 600],
+            [830, 0, 400, 900],
+            [-500, 700, 1200, 300],
+            [300, -700, 500, 500],
+            [-900, -300, 300, 300],
+        ];
+        let w = sized("n", 700, 500);
+        for seed in 0..50 {
+            let (x, y) = free_spot(&w, &placed, (400, 300), 30, &mut Rng::new(seed));
+            for [px, py, pw, ph] in placed {
+                let gap = apart((px, py, pw, ph), (x, y, 700, 500));
+                assert!(gap >= 30, "seed {seed}: {gap} px from {px},{py}");
+            }
+        }
+    }
+
+    #[test]
+    fn place_new_puts_new_windows_apart() {
+        let mut others = [sized("a", 800, 600), sized("b", 800, 600)];
+        others[1].x = 830;
+        let new = [sized("n", 500, 400), sized("m", 500, 400)];
+        let actions = place_new(&new, &others, (1280, 720), 30, &mut Rng::new(3));
+        let mut rects: Vec<_> = others.iter().map(|w| (w.x, w.y, w.w, w.h)).collect();
+        for (a, w) in actions.iter().zip(&new) {
+            let Action::MoveTo { window, x, y } = a else {
+                panic!("{a:?}")
+            };
+            assert_eq!(*window, w.id);
+            rects.push((*x, *y, w.w, w.h));
+        }
+        assert_eq!(rects.len(), 4);
+        for (i, &a) in rects.iter().enumerate() {
+            for &b in &rects[i + 1..] {
+                assert!(apart(a, b) >= 30, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn arrivals_only_tiled_toplevels_on_a_canvas() {
+        let on = |id: &str, workspace: &str, floating: bool| Window {
+            id: id.into(),
+            workspace: workspace.into(),
+            floating,
+            ..Window::default()
+        };
+        let before = [on("x", "1", true), on("y", "1", true), on("z", "2", false)];
+        let dialog = Window {
+            parent: "x".into(),
+            ..on("b", "1", false)
+        };
+        let fullscreen = Window {
+            fullscreen: true,
+            ..on("c", "1", false)
+        };
+        let mut now = before.to_vec();
+        now.extend([
+            on("a", "1", false),
+            dialog,
+            fullscreen,
+            on("d", "1", true),
+            on("e", "2", false),
+            on("f", "3", false),
+        ]);
+        let ids: Vec<String> = arrivals(&before, &now).into_iter().map(|w| w.id).collect();
+        assert_eq!(ids, ["a"]);
+        assert!(
+            arrivals(&now, &now).is_empty(),
+            "a reference list replays nothing"
+        );
+    }
+
+    fn tile(id: &str, column: i32, row: i32, w: i32) -> Window {
+        Window {
+            id: id.into(),
+            workspace: "1".into(),
+            column,
+            row,
+            w,
+            ..Window::default()
+        }
+    }
+
+    #[test]
+    fn tiling_groups_columns_and_rows() {
+        let floating = Window {
+            floating: true,
+            ..tile("f", -1, -1, 900)
+        };
+        let elsewhere = Window {
+            workspace: "2".into(),
+            ..tile("e", 0, 0, 900)
+        };
+        let windows = [
+            tile("p", 1, 0, 1280),
+            tile("q", 0, 1, 640),
+            floating,
+            tile("r", 0, 0, 640),
+            elsewhere,
+        ];
+        let column = |ids: &[&str], width| Column {
+            windows: ids.iter().map(|id| id.to_string()).collect(),
+            width,
+        };
+        assert_eq!(
+            tiling(&windows, "1", 2560),
+            [column(&["r", "q"], 0.25), column(&["p"], 0.5)]
+        );
+        // Umbriel gives the edge columns a pixel more than their fraction: no creep
+        let edge = [tile("e", 0, 0, 1271), tile("f", 1, 0, 1272)];
+        let widths: Vec<f64> = tiling(&edge, "1", 2540).iter().map(|c| c.width).collect();
+        assert_eq!(widths, [0.5, 0.5]);
+    }
+
+    #[test]
+    fn restore_rebuilds_columns_then_appends_new() {
+        let columns = [
+            Column {
+                windows: vec!["a".into(), "b".into()], // b closed since
+                width: 0.4,
+            },
+            Column {
+                windows: vec!["c".into()],
+                width: 0.6,
+            },
+        ];
+        let elsewhere = Window {
+            workspace: "2".into(),
+            ..tile("e", 0, 0, 900)
+        };
+        let windows = [
+            tile("c", 0, 0, 0),
+            tile("n", 1, 0, 0),
+            elsewhere,
+            tile("a", 2, 0, 0),
+        ];
+        let focus = |id: &str| Action::Focus { window: id.into() };
+        assert_eq!(
+            restore(&columns, &windows, "1", Some("n")),
+            [
+                focus("a"),
+                Action::ColumnMoveToLast,
+                Action::SetWidth { fraction: 0.4 },
+                focus("c"),
+                Action::ColumnMoveToLast,
+                Action::SetWidth { fraction: 0.6 },
+                focus("n"),
+                Action::ColumnMoveToLast,
+                focus("n"),
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_stacks_the_rest_of_a_column() {
+        let columns = [Column {
+            windows: vec!["a".into(), "b".into()],
+            width: 0.5,
+        }];
+        let windows = [tile("b", 0, 0, 0), tile("a", 1, 0, 0)];
+        let focus = |id: &str| Action::Focus { window: id.into() };
+        assert_eq!(
+            restore(&columns, &windows, "1", None),
+            [
+                focus("a"),
+                Action::ColumnMoveToLast,
+                Action::SetWidth { fraction: 0.5 },
+                focus("b"),
+                Action::ColumnMoveToLast,
+                Action::ConsumeLeft,
+            ]
+        );
+    }
+
+    #[test]
+    fn glide_moves_exactly_the_distance() {
+        let mut glide = Glide::new(1000.0, -333.0);
+        let (mut total, mut time) = ((0, 0), 0.0);
+        let first = glide.step(0.004);
+        assert!(first.0 < 100 && first.0 > 0, "eases in: {first:?}");
+        total = (total.0 + first.0, total.1 + first.1);
+        while !glide.done() {
+            let (dx, dy) = glide.step(0.004);
+            total = (total.0 + dx, total.1 + dy);
+            time += 0.004;
+            assert!(time < 2.0, "still {total:?} after 2 s");
+        }
+        assert_eq!(total, (1000, -333));
     }
 
     #[test]
