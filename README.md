@@ -38,7 +38,25 @@ or use the flake's `packages.default` from your system configuration. Without Ni
 
 The daemon reads `/dev/input/event*` directly, so your user must be in the `input` group.
 
-## Setup
+Umbriel keeps at least a quarter of every floating window on screen, which stops the canvas at its edges. Build Umbriel with a patch that lifts that limit (the author's is `floating-offscreen.patch` in their NixOS configuration).
+
+## Setup with Home Manager
+
+The flake has a Home Manager module. Next to Umbriel's own module:
+
+```nix
+imports = [ inputs.infinite-desktop.homeModules.default ];
+
+programs.infinite-desktop = {
+  enable = true;
+  settings.speed = 1.6;        # written to config.json, see Configuration
+  # keybinds.moveTiled = true; # Mod+Alt+arrows, off by default
+};
+```
+
+It starts the daemon with Umbriel and binds the keys below. Set `keybinds.enable = false` to bind them yourself.
+
+## Setup by hand
 
 Start the daemon with your session, for example from Umbriel's autostart. The optional argument is the pan speed:
 
@@ -46,22 +64,18 @@ Start the daemon with your session, for example from Umbriel's autostart. The op
 infinite-desktop daemon 1.6
 ```
 
-Then bind the commands. With Home Manager, the setup this was written for looks like:
+Then bind the commands in Umbriel:
 
-```nix
-programs.umbriel.settings.general.autostart = [
-  "${infinite}/bin/infinite-desktop daemon 1.6 > /tmp/infinite-desktop.log 2>&1"
-];
-programs.umbriel.settings.keybinds = {
-  "Mod+Left" = "spawn ${infinite}/bin/infinite-desktop navigate left";
-  "Mod+Shift+Left" = "spawn ${infinite}/bin/infinite-desktop move left";
-  "Mod+Ctrl+Left" = "spawn ${infinite}/bin/infinite-desktop resize left";
-  "Mod+Alt+Left" = "spawn ${infinite}/bin/infinite-desktop move-tiled left";
-  # … and the same for Right, Up, Down
-  "Mod+D" = "spawn ${infinite}/bin/infinite-desktop toggle";
-  "Mod+G" = "spawn ${infinite}/bin/infinite-desktop spread";
-};
-```
+| Keys | Command |
+|---|---|
+| Mod+arrows | `infinite-desktop navigate <dir>` |
+| Mod+Shift+arrows | `infinite-desktop move <dir>` |
+| Mod+Ctrl+arrows | `infinite-desktop resize <dir>` |
+| Mod+D | `infinite-desktop toggle` |
+| Mod+G | `infinite-desktop spread` |
+| Mod+Alt+arrows (optional) | `infinite-desktop move-tiled <dir>` |
+
+For example `"Mod+Left" = "spawn infinite-desktop navigate left";` in Umbriel's keybinds.
 
 ## Configuration
 

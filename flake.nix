@@ -10,6 +10,8 @@
     inputs.flake-parts.lib.mkFlake {inherit inputs;} {
       systems = ["x86_64-linux"];
 
+      flake.homeModules.default = import ./nix/home.nix inputs.self;
+
       perSystem = {pkgs, ...}: {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "infinite-desktop";
