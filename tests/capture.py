@@ -139,8 +139,8 @@ def navigate_cases():
             [a, win("b", 1500, 0, 300, 200), win("c", 2200, 600, 400, 300)]),
         nav("same_direction_fallback", "right",
             [a, win("b", 1500, 0, 300, 200), win("c", 2200, 1200, 400, 200)]),
-        nav("wrap_to_opposite_side", "right",
-            [a, win("b", 0, 500, 300, 200), win("c", 300, 1200, 400, 200)]),
+        # wrap_to_opposite_side: dropped, the port wraps to the farthest window
+        # instead of the nearest (ECARTS 29)
         nav("protected_target_not_focused", "left",
             [a, win("f", 0, 500, 400, 300, app_id="brave-browser")]),
         nav("navigate_tie_keeps_first", "down",

@@ -225,12 +225,12 @@ fn find_target<'a>(
     (cx, cy): (i32, i32),
     dir: Dir,
 ) -> Option<&'a Window> {
-    let closest = |dir: Dir, aligned_only: bool| {
-        let aligned = |w: &Window| match dir {
+    let past = |dir: Dir, aligned_only: bool| {
+        let aligned = move |w: &Window| match dir {
             Dir::Left | Dir::Right => current.y < w.y + w.h && w.y < current.y + current.h,
             Dir::Up | Dir::Down => current.x < w.x + w.w && w.x < current.x + current.w,
         };
-        let past = |w: &Window| {
+        let distance = move |w: &Window| {
             let (wx, wy) = center(w);
             let d = match dir {
                 Dir::Left => cx - wx,
@@ -242,19 +242,21 @@ fn find_target<'a>(
         };
         floating
             .iter()
-            .filter_map(|w| Some((*w, past(w)?)))
-            .min_by_key(|(_, d)| *d)
-            .map(|(w, _)| w)
+            .filter_map(move |w| Some((*w, distance(w)?)))
     };
+    let nearest = |dir, aligned_only| past(dir, aligned_only).min_by_key(|(_, d)| *d);
     let opposite = match dir {
         Dir::Left => Dir::Right,
         Dir::Right => Dir::Left,
         Dir::Up => Dir::Down,
         Dir::Down => Dir::Up,
     };
-    closest(dir, true)
-        .or_else(|| closest(dir, false))
-        .or_else(|| closest(opposite, false))
+    // nothing further that way: wrap round to the far end, as the Python
+    // meant to (it took the nearest, and a held key bounced between two)
+    nearest(dir, true)
+        .or_else(|| nearest(dir, false))
+        .or_else(|| past(opposite, false).max_by_key(|(_, d)| *d))
+        .map(|(w, _)| w)
 }
 
 pub fn toggle(saved: &mut Saved, workspace: &str, windows: &[Window]) -> Vec<Action> {
@@ -746,6 +748,37 @@ mod tests {
             );
             assert_eq!(got, c.expected, "{}", c.name);
         }
+    }
+
+    #[test]
+    fn navigate_wraps_to_the_farthest_window() {
+        // held at the edge, the key went back and forth between the last two
+        let at = |id: &str, x: i32| Window {
+            id: id.into(),
+            x,
+            y: 20,
+            w: 1270,
+            h: 1400,
+            floating: true,
+            ..Window::default()
+        };
+        let windows = [at("a", -2100), at("b", -700), at("c", 645)];
+        let screen = Screen {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        };
+        let focused = |dir| {
+            navigate(&windows, Some(&windows[2]), screen, dir)
+                .into_iter()
+                .find_map(|a| match a {
+                    Action::Focus { window } => Some(window),
+                    _ => None,
+                })
+        };
+        assert_eq!(focused(Dir::Right).as_deref(), Some("a"));
+        assert_eq!(focused(Dir::Left).as_deref(), Some("b"));
     }
 
     #[test]
