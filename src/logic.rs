@@ -456,7 +456,7 @@ pub fn arrivals(before: &[Window], now: &[Window]) -> Vec<Window> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Column {
     pub windows: Vec<String>, // from the top
-    pub width: f64,           // of the tiling width (see `Conn::tiling_width`)
+    pub width: f64,           // of the tiling width (see `Compositor::tiling_width`)
 }
 
 /// The canvas of `workspace` as columns, left to right: a window joins the

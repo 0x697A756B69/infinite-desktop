@@ -1,10 +1,10 @@
 mod commands;
+mod compositor;
 mod config;
 mod daemon;
 mod input;
 mod logic;
 mod overlay;
-mod umbriel;
 
 use std::process::ExitCode;
 

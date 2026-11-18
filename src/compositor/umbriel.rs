@@ -1,3 +1,6 @@
+//! Umbriel, over its JSON socket.
+
+use super::{runtime_path, Animation, Compositor};
 use crate::logic::{Action, Screen, Window};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -7,13 +10,6 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
-
-/// `name` in $XDG_RUNTIME_DIR, private to the user and cleared at logout.
-pub fn runtime_path(name: &str) -> io::Result<PathBuf> {
-    let dir = env::var_os("XDG_RUNTIME_DIR")
-        .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))?;
-    Ok(PathBuf::from(dir).join(name))
-}
 
 pub struct Conn {
     reader: BufReader<UnixStream>,
@@ -89,16 +85,6 @@ impl Conn {
         Ok(conn)
     }
 
-    /// Every window, at the next change to any of them. Blocks till then.
-    pub fn next_windows(&mut self) -> io::Result<Vec<Window>> {
-        loop {
-            let mut message = self.message()?;
-            if message["event"] == "windows" {
-                return Ok(serde_json::from_value(message["data"].take())?);
-            }
-        }
-    }
-
     fn from_stream(stream: UnixStream) -> io::Result<Conn> {
         Ok(Conn {
             reader: BufReader::new(stream.try_clone()?),
@@ -138,15 +124,35 @@ impl Conn {
         Ok(serde_json::from_value(self.reply()?)?)
     }
 
-    pub fn windows(&mut self) -> io::Result<Vec<Window>> {
+    fn focused_output(&mut self) -> io::Result<Output> {
+        let outputs: Vec<Output> = self.query("outputs")?;
+        outputs
+            .into_iter()
+            .find(|o| o.focused)
+            .ok_or_else(|| io::Error::other("no focused output"))
+    }
+}
+
+impl Compositor for Conn {
+    /// Blocks till then.
+    fn next_windows(&mut self) -> io::Result<Vec<Window>> {
+        loop {
+            let mut message = self.message()?;
+            if message["event"] == "windows" {
+                return Ok(serde_json::from_value(message["data"].take())?);
+            }
+        }
+    }
+
+    fn windows(&mut self) -> io::Result<Vec<Window>> {
         self.query("windows")
     }
 
-    pub fn focused_window(&mut self) -> io::Result<Option<Window>> {
+    fn focused_window(&mut self) -> io::Result<Option<Window>> {
         self.query("focused-window")
     }
 
-    pub fn active_workspace(&mut self) -> io::Result<String> {
+    fn active_workspace(&mut self) -> io::Result<String> {
         let workspaces: Vec<Workspace> = self.query("workspaces")?;
         workspaces
             .into_iter()
@@ -155,16 +161,8 @@ impl Conn {
             .ok_or_else(|| io::Error::other("no focused workspace"))
     }
 
-    fn focused_output(&mut self) -> io::Result<Output> {
-        let outputs: Vec<Output> = self.query("outputs")?;
-        outputs
-            .into_iter()
-            .find(|o| o.focused)
-            .ok_or_else(|| io::Error::other("no focused output"))
-    }
-
     /// Time between two frames of the focused screen, 60 Hz if unknown.
-    pub fn frame(&mut self) -> io::Result<Duration> {
+    fn frame(&mut self) -> io::Result<Duration> {
         let output = self.focused_output()?;
         let current = output.modes.iter().find(|m| m.current);
         let mhz = current
@@ -175,7 +173,7 @@ impl Conn {
 
     /// How wide a column of the focused screen would be at a fraction of 1: the
     /// usable width less the tiling gaps (measured: four of them).
-    pub fn tiling_width(&mut self) -> io::Result<i32> {
+    fn tiling_width(&mut self) -> io::Result<i32> {
         let width = self.focused_output()?.usable_area.width;
         let request = json!({"cmd": "config-get", "args": ["layout.gap"]});
         writeln!(self.writer, "{request}")?;
@@ -183,7 +181,7 @@ impl Conn {
         Ok(width - 4 * gap as i32)
     }
 
-    pub fn screen(&mut self) -> io::Result<Screen> {
+    fn screen(&mut self) -> io::Result<Screen> {
         let o = self.focused_output()?;
         Ok(Screen {
             x: o.position.x,
@@ -193,9 +191,12 @@ impl Conn {
         })
     }
 
-    /// Turns one of Umbriel's animations off (`windows_move` lags behind a pan,
-    /// `layers` fades the zoomed-out view in) or back to what the user's config says.
-    pub fn animate(&mut self, what: &str, on: bool) -> io::Result<()> {
+    /// `windows_move` lags behind a pan, `layers` fades the zoomed-out view in.
+    fn animate(&mut self, animation: Animation, on: bool) -> io::Result<()> {
+        let what = match animation {
+            Animation::Moves => "windows_move",
+            Animation::Layers => "layers",
+        };
         let key = format!("animation.{what}.enabled");
         let request = if on {
             json!({"cmd": "config-unset", "args": [key]})
@@ -206,8 +207,8 @@ impl Conn {
         self.reply().map(drop)
     }
 
-    /// Sends every action at once, reads one reply per action, returns the first error.
-    pub fn send(&mut self, actions: &[Action]) -> io::Result<()> {
+    /// Reads one reply per action.
+    fn send(&mut self, actions: &[Action]) -> io::Result<()> {
         let needs_area = |a: &Action| matches!(a, Action::MoveTo { .. } | Action::ResizeBy { .. });
         let area = if actions.iter().any(needs_area) {
             self.focused_output()?.usable_area
@@ -277,20 +278,6 @@ mod tests {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         theirs.write_all(replies.as_bytes()).unwrap();
         (Conn::from_stream(ours).unwrap(), theirs) // keep the peer open
-    }
-
-    #[test]
-    fn runtime_path_joins_xdg_runtime_dir() {
-        let dir = env::var_os("XDG_RUNTIME_DIR");
-        env::set_var("XDG_RUNTIME_DIR", "/run/user/1000");
-        let path = runtime_path("x.json").unwrap();
-        env::remove_var("XDG_RUNTIME_DIR");
-        let unset = runtime_path("x.json");
-        if let Some(dir) = dir {
-            env::set_var("XDG_RUNTIME_DIR", dir);
-        }
-        assert_eq!(path, std::path::Path::new("/run/user/1000/x.json"));
-        assert!(unset.is_err());
     }
 
     #[test]
@@ -379,8 +366,8 @@ mod tests {
     #[test]
     fn animate_sets_then_unsets_umbriel_config() {
         let (mut conn, server) = pair("{\"ok\":null}\n{\"ok\":null}\n");
-        conn.animate("layers", false).unwrap();
-        conn.animate("layers", true).unwrap();
+        conn.animate(Animation::Layers, false).unwrap();
+        conn.animate(Animation::Layers, true).unwrap();
         let mut sent = BufReader::new(server);
         let mut line = || {
             let mut line = String::new();

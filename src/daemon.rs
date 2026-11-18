@@ -1,4 +1,5 @@
 use crate::commands::clock_rng;
+use crate::compositor::{self, runtime_path, Animation, Compositor};
 use crate::input::{self, Kind, Modifier, BTN_LEFT, EV_KEY, EV_REL, REL_WHEEL, REL_X, REL_Y};
 use crate::input::{
     KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
@@ -6,7 +7,6 @@ use crate::input::{
 };
 use crate::logic::{self, Action, Window};
 use crate::overlay::Overlay;
-use crate::umbriel::{runtime_path, Conn};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
@@ -133,7 +133,7 @@ fn glide_to(
     id: &str,
     track: &mut Option<String>,
 ) -> io::Result<()> {
-    let c = &mut Conn::open()?;
+    let c = &mut *compositor::open()?;
     let Some(w) = c.windows()?.into_iter().find(|w| w.id == id) else {
         return Ok(()); // closed already
     };
@@ -141,7 +141,7 @@ fn glide_to(
     let (dx, dy) = (cx - w.x - w.w / 2, cy - w.y - w.h / 2);
     let mut glide = logic::Glide::new(f64::from(dx), f64::from(dy));
     let frame = c.frame()?;
-    c.animate("windows_move", false)?;
+    c.animate(Animation::Moves, false)?;
     let (mut last, mut next) = (Instant::now(), Instant::now() + frame);
     while !glide.done() {
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -168,7 +168,7 @@ fn glide_to(
         let moves = shift(c, None, dx, dy)?;
         logged(c.send(&moves))?;
     }
-    c.animate("windows_move", true)
+    c.animate(Animation::Moves, true)
 }
 
 /// Runs frames until Super+Alt and Super+click are released and the pan has
@@ -181,7 +181,7 @@ fn gesture(
     speed: f64,
     track: &mut Option<String>,
 ) -> io::Result<()> {
-    let c = &mut Conn::open()?;
+    let c = &mut *compositor::open()?;
     let inverted = runtime_path(INVERT_FILE)
         .and_then(fs::read_to_string)
         .is_ok_and(|s| s.trim() == "inverse");
@@ -238,7 +238,7 @@ fn gesture(
         let actions = if mods.pan() || camera.moving() || zoom.is_some() {
             dragged = None;
             if !still {
-                c.animate("windows_move", false)?;
+                c.animate(Animation::Moves, false)?;
                 still = true;
             }
             // the motion of the frame where the keys went up still counts
@@ -252,12 +252,12 @@ fn gesture(
             };
             if zoom.is_none() && target < 1.0 {
                 // Umbriel would fade the view in while the windows hide under it
-                c.animate("layers", false)?;
+                c.animate(Animation::Layers, false)?;
                 match Zoom::open(c) {
                     Ok(opened) => zoom = Some(opened),
                     Err(e) => {
                         eprintln!("infinite-desktop: zoom: {e}");
-                        c.animate("layers", true)?;
+                        c.animate(Animation::Layers, true)?;
                         target = 1.0;
                     }
                 }
@@ -272,7 +272,7 @@ fn gesture(
                 // the real windows catch up with the view, then it goes over them
                 logged(c.send(&moves))?;
                 zoom = None;
-                c.animate("layers", true)?;
+                c.animate(Animation::Layers, true)?;
                 Vec::new()
             } else {
                 moves
@@ -299,7 +299,7 @@ fn gesture(
         logged(c.send(&actions))?;
     }
     if still {
-        c.animate("windows_move", true)?;
+        c.animate(Animation::Moves, true)?;
     }
     Ok(())
 }
@@ -313,7 +313,7 @@ struct Zoom {
 }
 
 impl Zoom {
-    fn open(c: &mut Conn) -> io::Result<Zoom> {
+    fn open(c: &mut dyn Compositor) -> io::Result<Zoom> {
         let workspace = c.active_workspace()?;
         // Umbriel answers an error when nothing has the focus: no window on top
         // then; a broken connection fails the next request anyway
@@ -332,7 +332,7 @@ impl Zoom {
 
 impl Drop for Zoom {
     fn drop(&mut self) {
-        if let Err(e) = Conn::open().and_then(|mut c| c.send(&[Action::ShowDesktop])) {
+        if let Err(e) = compositor::open().and_then(|mut c| c.send(&[Action::ShowDesktop])) {
             eprintln!("infinite-desktop: windows left hidden: {e}");
         }
         // the view goes once the real windows are back on screen under it
@@ -343,7 +343,12 @@ impl Drop for Zoom {
 }
 
 /// Moves the floating windows of the active workspace, read afresh like the Python.
-fn shift(c: &mut Conn, except: Option<&String>, dx: i32, dy: i32) -> io::Result<Vec<Action>> {
+fn shift(
+    c: &mut dyn Compositor,
+    except: Option<&String>,
+    dx: i32,
+    dy: i32,
+) -> io::Result<Vec<Action>> {
     if (dx, dy) == (0, 0) {
         return Ok(Vec::new());
     }
@@ -363,9 +368,9 @@ fn shift(c: &mut Conn, except: Option<&String>, dx: i32, dy: i32) -> io::Result<
 /// Gives Umbriel its animations back after a gesture that failed mid-pan.
 /// Usually there is nothing to give back, and Umbriel says so: not an error.
 fn restore_animation() {
-    if let Ok(mut c) = Conn::open() {
-        let _ = c.animate("windows_move", true);
-        let _ = c.animate("layers", true);
+    if let Ok(mut c) = compositor::open() {
+        let _ = c.animate(Animation::Moves, true);
+        let _ = c.animate(Animation::Layers, true);
     }
 }
 
@@ -407,7 +412,7 @@ fn watch_windows(tx: &Sender<Msg>, gap: i32) {
 }
 
 fn follow_windows(tx: &Sender<Msg>, gap: i32, wait: &mut Duration) -> io::Result<()> {
-    let mut watch = Conn::watch()?;
+    let mut watch = compositor::watch()?;
     let mut before = watch.next_windows()?; // already there: left alone
     *wait = Duration::from_secs(1);
     loop {
@@ -432,7 +437,7 @@ fn follow_windows(tx: &Sender<Msg>, gap: i32, wait: &mut Duration) -> io::Result
 /// Floats `w` onto a free spot of its canvas, and focuses it if its
 /// workspace is the active one: then the camera should come to it.
 fn land(w: &Window, gap: i32) -> io::Result<bool> {
-    let c = &mut Conn::open()?;
+    let c = &mut *compositor::open()?;
     c.send(&[logic::toggle_floating(w)])?;
     let mut windows = c.windows()?; // its floating size
     windows.retain(|o| o.workspace == w.workspace);

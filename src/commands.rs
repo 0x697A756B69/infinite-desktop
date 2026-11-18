@@ -1,5 +1,5 @@
+use crate::compositor::{self, runtime_path};
 use crate::logic::{self, Action, Dir, Rng, Window};
-use crate::umbriel::{runtime_path, Conn};
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,7 +9,7 @@ const STATE_FILE: &str = "floating_tile_state.json";
 
 /// `navigate`, `move`, `move-tiled` or `resize`.
 pub fn with_dir(cmd: &str, dir: Dir, step: i32) -> io::Result<()> {
-    let mut conn = Conn::open()?;
+    let mut conn = compositor::open()?;
     let focused = conn.focused_window()?;
     if cmd == "resize" {
         let action = focused.and_then(|w| logic::resize(&w, dir, step));
@@ -40,7 +40,7 @@ pub fn toggle(gap: i32) -> io::Result<()> {
         }
         Err(TryLockError::Error(e)) => return Err(e),
     }
-    let mut conn = Conn::open()?;
+    let mut conn = compositor::open()?;
     let workspace = conn.active_workspace()?;
     let windows = conn.windows()?;
     let focused = conn.focused_window().unwrap_or(None).map(|w| w.id);
@@ -98,7 +98,7 @@ pub fn toggle(gap: i32) -> io::Result<()> {
 
 /// Floats every window of the workspace and lays them out around the focused one.
 pub fn spread(gap: i32) -> io::Result<()> {
-    let mut conn = Conn::open()?;
+    let mut conn = compositor::open()?;
     let Some(focused) = conn.focused_window()? else {
         return Ok(());
     };
