@@ -173,7 +173,7 @@ fn glide_to(
 
 /// Runs frames until Super+Alt and Super+click are released and the pan has
 /// glided to a stop, on a fresh connection: one kept across gestures dies when
-/// Umbriel restarts. A window that wants the camera meanwhile waits in `track`.
+/// the compositor restarts. A window that wants the camera meanwhile waits in `track`.
 fn gesture(
     rx: &Receiver<Msg>,
     mods: &mut Mods,
@@ -191,12 +191,12 @@ fn gesture(
     let mut camera = logic::Camera::default();
     let mut zoom: Option<Zoom> = None;
     let mut target = 1.0; // the scale the zoom heads for
-    let mut still = false; // Umbriel move animation turned off
+    let mut still = false; // the compositor's move animation turned off
     let frame = c.frame()?;
     let (mut last, mut next) = (Instant::now(), Instant::now() + frame);
     let mut grabbed = false;
     while mods.active() || camera.moving() || zoom.is_some() {
-        // a button already down when the pan starts would never come up for Umbriel
+        // a button already down when the pan starts would never come up for the compositor
         let want = mods.pan() && (grabbed || !mods.btn);
         if want != grabbed {
             grabbed = want;
@@ -251,7 +251,7 @@ fn gesture(
                 1.0
             };
             if zoom.is_none() && target < 1.0 {
-                // Umbriel would fade the view in while the windows hide under it
+                // the compositor would fade the view in while the windows hide under it
                 c.animate(Animation::Layers, false)?;
                 match Zoom::open(c) {
                     Ok(opened) => zoom = Some(opened),
@@ -263,19 +263,19 @@ fn gesture(
                 }
                 last = Instant::now(); // the time spent opening is no step of the zoom
             }
-            if let Some(z) = &mut zoom {
-                z.scale = logic::ease(z.scale, target, dt.as_secs_f64());
-                z.overlay.frame(z.scale, dx, dy)?;
-            }
-            let moves = shift(c, None, dx, dy)?;
-            if zoom.as_ref().is_some_and(|z| z.scale == 1.0) {
-                // the real windows catch up with the view, then it goes over them
-                logged(c.send(&moves))?;
-                zoom = None;
-                c.animate(Animation::Layers, true)?;
-                Vec::new()
-            } else {
-                moves
+            match &mut zoom {
+                None => shift(c, None, dx, dy)?,
+                // the hidden windows wait: they move once, when the view goes
+                Some(z) => {
+                    z.scale = logic::ease(z.scale, target, dt.as_secs_f64());
+                    z.overlay.frame(z.scale, dx, dy)?;
+                    z.moved = (z.moved.0 + dx, z.moved.1 + dy);
+                    if z.scale == 1.0 {
+                        zoom.take().map_or(Ok(()), |z| z.close(c))?;
+                        c.animate(Animation::Layers, true)?;
+                    }
+                    Vec::new()
+                }
             }
         } else if raw == [0, 0] {
             Vec::new() // dragging, but the mouse did not move
@@ -310,30 +310,82 @@ fn gesture(
 struct Zoom {
     overlay: Overlay,
     scale: f64,
+    hidden: bool,            // the real windows: then they come back when it goes
+    moved: (i32, i32),       // by the pan meanwhile
+    focused: Option<String>, // given back at the end
 }
 
 impl Zoom {
     fn open(c: &mut dyn Compositor) -> io::Result<Zoom> {
         let workspace = c.active_workspace()?;
-        // Umbriel answers an error when nothing has the focus: no window on top
-        // then; a broken connection fails the next request anyway
+        // the compositor may answer an error when nothing has the focus: no
+        // window on top then; a broken connection fails the next request anyway
         let focused = c.focused_window().unwrap_or(None).map(|w| w.id);
         let mut windows = c.windows()?;
-        windows.retain(|w| w.floating && w.workspace == workspace);
+        windows.retain(|w| w.floating && !w.fullscreen && w.workspace == workspace);
         windows.sort_by_key(|w| Some(&w.id) == focused.as_ref());
-        let overlay = Overlay::open(&windows, c.screen()?)?;
-        c.send(&[Action::ShowDesktop])?;
-        Ok(Zoom {
+        let screen = c.screen()?;
+        let mut overlay = Overlay::open(screen)?;
+        // a compositor that only captures windows on screen: bring the others
+        // in for a moment, under a still of the screen
+        let offscreen = !c.captures_offscreen();
+        let away: Vec<&Window> = windows
+            .iter()
+            .filter(|w| offscreen && !logic::on_screen(w, screen))
+            .collect();
+        let (cx, cy) = screen.center();
+        let moves = |to_middle: bool| -> Vec<Action> {
+            away.iter()
+                .map(|w| Action::MoveTo {
+                    window: w.id.clone(),
+                    x: if to_middle { cx - w.w / 2 } else { w.x },
+                    y: if to_middle { cy - w.h / 2 } else { w.y },
+                })
+                .collect()
+        };
+        if !away.is_empty() {
+            overlay.freeze()?;
+        }
+        let captured = c
+            .send(&moves(true))
+            .and_then(|()| overlay.capture(&windows));
+        c.send(&moves(false))?; // back, even when that failed half way
+        captured?;
+        let mut zoom = Zoom {
             overlay,
             scale: 1.0,
-        })
+            hidden: false,
+            moved: (0, 0),
+            focused,
+        };
+        zoom.overlay.show()?;
+        zoom.hidden = true; // before the toggle: a half hide is undone too
+        c.send(&[Action::ShowDesktop])?;
+        Ok(zoom)
+    }
+
+    /// Brings the real windows back, where the pan took the view meanwhile,
+    /// with the focus; the view goes once they are on screen under it.
+    fn close(mut self, c: &mut dyn Compositor) -> io::Result<()> {
+        if self.hidden {
+            self.hidden = false; // tried once: a second toggle would hide them again
+            c.send(&[Action::ShowDesktop])?;
+        }
+        let (dx, dy) = self.moved;
+        let mut actions = shift(c, None, dx, dy)?;
+        actions.extend(self.focused.take().map(|window| Action::Focus { window }));
+        logged(c.send(&actions))?;
+        Ok(())
     }
 }
 
 impl Drop for Zoom {
     fn drop(&mut self) {
-        if let Err(e) = compositor::open().and_then(|mut c| c.send(&[Action::ShowDesktop])) {
-            eprintln!("infinite-desktop: windows left hidden: {e}");
+        if self.hidden {
+            let shown = compositor::open().and_then(|mut c| c.send(&[Action::ShowDesktop]));
+            if let Err(e) = shown {
+                eprintln!("infinite-desktop: windows left hidden: {e}");
+            }
         }
         // the view goes once the real windows are back on screen under it
         if let Err(e) = self.overlay.settle() {
@@ -356,7 +408,9 @@ fn shift(
     let windows = c.windows()?;
     Ok(windows
         .into_iter()
-        .filter(|w| w.floating && w.workspace == workspace && Some(&w.id) != except)
+        .filter(|w| {
+            w.floating && !w.fullscreen && w.workspace == workspace && Some(&w.id) != except
+        })
         .map(|w| Action::MoveBy {
             window: w.id,
             dx,
@@ -365,8 +419,8 @@ fn shift(
         .collect())
 }
 
-/// Gives Umbriel its animations back after a gesture that failed mid-pan.
-/// Usually there is nothing to give back, and Umbriel says so: not an error.
+/// Gives the compositor its animations back after a gesture that failed mid-pan.
+/// Usually nothing was turned off: an error then is nothing to report.
 fn restore_animation() {
     if let Ok(mut c) = compositor::open() {
         let _ = c.animate(Animation::Moves, true);
@@ -374,7 +428,7 @@ fn restore_animation() {
     }
 }
 
-/// Takes the mice away from Umbriel, or gives them back. The kernel gives them
+/// Takes the mice away from the compositor, or gives them back. The kernel gives them
 /// back by itself if the daemon dies.
 fn grab(mice: &Mice, on: bool) {
     for (path, mouse) in mice.lock().unwrap().iter() {
@@ -385,7 +439,7 @@ fn grab(mice: &Mice, on: bool) {
     }
 }
 
-/// Umbriel refusing a request (closed window…) is logged and gives `None`;
+/// The compositor refusing a request (closed window…) is logged and gives `None`;
 /// a broken connection ends the gesture.
 fn logged<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
@@ -399,7 +453,7 @@ fn logged<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 
 /// Floats each window opened tiled on a canvas onto a free spot, and asks
 /// the main thread to glide to it when it is on the active workspace.
-/// Listens again after 1 s, 2, 4… up to 30 s if Umbriel goes away.
+/// Listens again after 1 s, 2, 4… up to 30 s if the compositor goes away.
 fn watch_windows(tx: &Sender<Msg>, gap: i32) {
     let mut wait = Duration::from_secs(1);
     loop {

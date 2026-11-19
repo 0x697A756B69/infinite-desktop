@@ -1,5 +1,6 @@
 //! What the daemon and the commands ask of a compositor, and the one in use.
 
+pub mod hyprland;
 pub mod umbriel;
 
 use crate::logic::{Action, Screen, Window};
@@ -24,6 +25,10 @@ pub trait Compositor {
     fn send(&mut self, actions: &[Action]) -> io::Result<()>;
     /// Every window, at the next change to any of them: on a `watch` connection.
     fn next_windows(&mut self) -> io::Result<Vec<Window>>;
+    /// Whether it can capture a window off screen, for the zoomed-out view.
+    fn captures_offscreen(&self) -> bool {
+        true
+    }
 }
 
 /// Animations that would lag behind the daemon.
@@ -33,13 +38,20 @@ pub enum Animation {
     Layers, // layer surfaces showing up: the zoomed-out view
 }
 
-/// A connection to the compositor in use.
+/// A connection to the compositor in use: Hyprland when its instance is set,
+/// else Umbriel.
 pub fn open() -> io::Result<Box<dyn Compositor>> {
+    if hyprland::Conn::running() {
+        return Ok(Box::new(hyprland::Conn::open()?));
+    }
     Ok(Box::new(umbriel::Conn::open()?))
 }
 
 /// A connection that hears of every change to the windows.
 pub fn watch() -> io::Result<Box<dyn Compositor>> {
+    if hyprland::Conn::running() {
+        return Ok(Box::new(hyprland::Conn::watch()?));
+    }
     Ok(Box::new(umbriel::Conn::watch()?))
 }
 

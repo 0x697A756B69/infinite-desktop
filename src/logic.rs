@@ -72,6 +72,11 @@ impl Screen {
     }
 }
 
+/// Whether any of `w` shows on `screen`.
+pub fn on_screen(w: &Window, s: Screen) -> bool {
+    w.x < s.x + s.w && s.x < w.x + w.w && w.y < s.y + s.h && s.y < w.y + w.h
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Dir {
@@ -106,6 +111,7 @@ pub enum Action {
     MoveTiled { dir: Dir },
     ToggleFloating { window: String },
     ShowDesktop,      // hides the floating windows of the workspace, or gives them back
+    Columns,          // the active workspace tiles in scrolling columns
     ColumnMoveToLast, // the focused column
     ConsumeLeft,      // stacks the focused window into the column on its left
     SetWidth { fraction: f64 }, // of the focused column, of the tiling width
@@ -174,7 +180,11 @@ pub fn navigate(
     screen: Screen,
     dir: Dir,
 ) -> Vec<Action> {
-    let floating: Vec<&Window> = windows.iter().filter(|w| w.floating).collect();
+    // fullscreen windows stay put: not part of the canvas
+    let floating: Vec<&Window> = windows
+        .iter()
+        .filter(|w| w.floating && !w.fullscreen)
+        .collect();
     if floating.is_empty() {
         return vec![Action::FocusDir { dir }];
     }
@@ -495,7 +505,7 @@ pub fn canvas_columns(windows: &[Window], workspace: &str, tiling_width: i32) ->
 }
 
 /// Puts the just tiled windows of `workspace` back in `columns`, the
-/// windows it does not know at the end. Umbriel only rearranges the focused
+/// windows it does not know at the end. The compositors only rearrange the focused
 /// window, hence a focus before each move.
 pub fn restore(
     columns: &[Column],
@@ -779,6 +789,37 @@ mod tests {
         };
         assert_eq!(focused(Dir::Right).as_deref(), Some("a"));
         assert_eq!(focused(Dir::Left).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn navigate_leaves_fullscreen_windows_out_of_the_canvas() {
+        // Hyprland refuses to move them: they stay put while the canvas pans
+        let at = |id: &str, x: i32, fullscreen| Window {
+            id: id.into(),
+            x,
+            y: 20,
+            w: 1270,
+            h: 1400,
+            floating: true,
+            fullscreen,
+            ..Window::default()
+        };
+        let windows = [at("a", 645, false), at("b", 2000, false), at("f", 0, true)];
+        let screen = Screen {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        };
+        let actions = navigate(&windows, Some(&windows[0]), screen, Dir::Right);
+        let moved: Vec<&str> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::MoveBy { window, .. } => Some(window.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moved, ["a", "b"]);
     }
 
     #[test]
@@ -1173,6 +1214,28 @@ mod tests {
             1,
             "600 px of 1000"
         );
+    }
+
+    #[test]
+    fn on_screen_means_overlapping_it() {
+        let screen = Screen {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        };
+        let at = |x, y| Window {
+            x,
+            y,
+            w: 800,
+            h: 600,
+            ..Window::default()
+        };
+        assert!(on_screen(&at(100, 100), screen));
+        assert!(on_screen(&at(-799, 100), screen), "one pixel in");
+        assert!(!on_screen(&at(-800, 100), screen), "touching the edge only");
+        assert!(!on_screen(&at(2560, 0), screen));
+        assert!(!on_screen(&at(100, -5000), screen));
     }
 
     #[test]

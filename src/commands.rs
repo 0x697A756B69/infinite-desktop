@@ -62,17 +62,14 @@ pub fn toggle(gap: i32) -> io::Result<()> {
         fs::write(&state, serde_json::to_string_pretty(&saved)?)?;
     }
     let Some(positions) = positions else {
-        conn.send(&actions)?;
-        if !columns.is_empty() {
-            let windows = conn.windows()?; // tiled now
-            conn.send(&logic::restore(
-                &columns,
-                &windows,
-                &workspace,
-                focused.as_deref(),
-            ))?;
+        if columns.is_empty() {
+            return conn.send(&actions);
         }
-        return Ok(());
+        actions.insert(0, Action::Columns); // before the windows tile
+        conn.send(&actions)?;
+        let windows = conn.windows()?; // tiled now
+        let focused = focused.as_deref();
+        return conn.send(&logic::restore(&columns, &windows, &workspace, focused));
     };
     // back to the canvas: the windows tiled since have no place there yet
     let new: Vec<&Window> = windows

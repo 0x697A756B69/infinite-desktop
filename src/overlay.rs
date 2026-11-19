@@ -1,7 +1,7 @@
-//! The zoomed-out view: a clear layer over the whole screen where Umbriel
-//! draws a snapshot of each window, scaled around the screen center; the
-//! caller hides the real windows so that the wallpaper shows. Umbriel itself
-//! cannot zoom, but it scales a buffer for free (viewporter), so a frame only
+//! The zoomed-out view: a clear layer over the whole screen where the
+//! compositor draws a snapshot of each window, scaled around the screen
+//! center; the caller hides the real windows so that the wallpaper shows. The
+//! compositor itself cannot zoom, but it scales a buffer for free (viewporter), so a frame only
 //! moves and resizes subsurfaces: no client redraws anything.
 
 use crate::logic::{Screen, Window};
@@ -15,7 +15,7 @@ use wayland_client::backend::WaylandError;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::wl_shm::{self, Format};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm_pool};
-use wayland_client::protocol::{wl_subcompositor, wl_subsurface, wl_surface};
+use wayland_client::protocol::{wl_output, wl_subcompositor, wl_subsurface, wl_surface};
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, EventQueue};
 use wayland_client::{QueueHandle, WEnum};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
@@ -23,6 +23,7 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
 };
 use wayland_protocols::ext::image_capture_source::v1::client::{
     ext_foreign_toplevel_image_capture_source_manager_v1 as sources, ext_image_capture_source_v1,
+    ext_output_image_capture_source_manager_v1 as outputs,
 };
 use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_frame_v1 as frame, ext_image_copy_capture_manager_v1 as copy,
@@ -33,15 +34,27 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1 as layer_shell, zwlr_layer_surface_v1 as layer_surface,
 };
 
-/// Longest wait for Umbriel: the daemon holds the mice while it waits.
+/// Longest wait for the compositor: the daemon holds the mice while it waits.
 const TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct Overlay {
     queue: EventQueue<State>,
     state: State,
-    center: (f64, f64),
+    screen: Screen,
     surface: wl_surface::WlSurface,
+    background: wl_buffer::WlBuffer, // see-through
+    globals: Globals,
     thumbs: Vec<Thumb>,
+}
+
+struct Globals {
+    compositor: wl_compositor::WlCompositor,
+    subcompositor: wl_subcompositor::WlSubcompositor,
+    shm: wl_shm::WlShm,
+    viewporter: wp_viewporter::WpViewporter,
+    toplevels: sources::ExtForeignToplevelImageCaptureSourceManagerV1,
+    outputs: outputs::ExtOutputImageCaptureSourceManagerV1,
+    copy: copy::ExtImageCopyCaptureManagerV1,
 }
 
 /// A window's snapshot and where the window is on the canvas, relative to the screen.
@@ -51,100 +64,54 @@ struct Thumb {
     viewport: wp_viewport::WpViewport,
     rect: [f64; 4],
     /// The snapshot at full, half and quarter size, like a game's mipmaps:
-    /// Umbriel never shrinks one more than twice, which would make text
+    /// the compositor never shrinks one more than twice, which would make text
     /// shimmer. Each with its size, margin left out.
     levels: Vec<(wl_buffer::WlBuffer, (i32, i32))>,
     level: usize, // the one attached, none at first
 }
 
+/// The capture session of the screen itself, for `freeze`.
+struct Still;
+
 #[derive(Default)]
 struct State {
     toplevels: Vec<(handle::ExtForeignToplevelHandleV1, String)>, // and their identifier
     formats: Vec<(i32, i32, Option<Format>)>,                     // per window
+    still: (i32, i32, Option<Format>),                            // of the screen
     pending: usize,                                               // frames still being copied
     failed: bool,                                                 // a copy failed
     configured: Option<u32>,
-    shown: bool, // the last frame is on screen: like a game, draw only then
+    output: Option<wl_output::WlOutput>, // the screen the layer shows on
+    shown: bool,                         // the last frame is on screen: like a game, draw only then
 }
 
 impl Overlay {
-    /// Snapshots `windows`, bottom first, and covers `screen` with them.
-    pub fn open(windows: &[Window], screen: Screen) -> io::Result<Overlay> {
+    /// A clear layer over the focused screen, `screen`: nothing on it yet.
+    pub fn open(screen: Screen) -> io::Result<Overlay> {
         let conn = Connection::connect_to_env().map_err(io::Error::other)?;
         let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(io::Error::other)?;
         let qh = &queue.handle();
         let bind_err = |e| io::Error::other(format!("wayland: {e}"));
-        let compositor: wl_compositor::WlCompositor =
-            globals.bind(qh, 4..=6, ()).map_err(bind_err)?;
-        let subcompositor: wl_subcompositor::WlSubcompositor =
-            globals.bind(qh, 1..=1, ()).map_err(bind_err)?;
-        let shm: wl_shm::WlShm = globals.bind(qh, 1..=1, ()).map_err(bind_err)?;
-        let viewporter: wp_viewporter::WpViewporter =
-            globals.bind(qh, 1..=1, ()).map_err(bind_err)?;
         let layers: layer_shell::ZwlrLayerShellV1 =
             globals.bind(qh, 1..=4, ()).map_err(bind_err)?;
         let _list: list::ExtForeignToplevelListV1 =
             globals.bind(qh, 1..=1, ()).map_err(bind_err)?;
-        let sources: sources::ExtForeignToplevelImageCaptureSourceManagerV1 =
-            globals.bind(qh, 1..=1, ()).map_err(bind_err)?;
-        let copy: copy::ExtImageCopyCaptureManagerV1 =
-            globals.bind(qh, 1..=1, ()).map_err(bind_err)?;
-        let mut state = State {
-            formats: vec![(0, 0, None); windows.len()],
-            ..State::default()
+        let found = Globals {
+            compositor: globals.bind(qh, 4..=6, ()).map_err(bind_err)?,
+            subcompositor: globals.bind(qh, 1..=1, ()).map_err(bind_err)?,
+            shm: globals.bind(qh, 1..=1, ()).map_err(bind_err)?,
+            viewporter: globals.bind(qh, 1..=1, ()).map_err(bind_err)?,
+            toplevels: globals.bind(qh, 1..=1, ()).map_err(bind_err)?,
+            outputs: globals.bind(qh, 1..=1, ()).map_err(bind_err)?,
+            copy: globals.bind(qh, 1..=1, ()).map_err(bind_err)?,
         };
-        // every window, or none: a window left out would hide without a snapshot
-        let id = |s: &State, w: &Window| s.toplevels.iter().position(|(_, id)| *id == w.id);
-        wait(&mut queue, &mut state, |s| {
-            windows.iter().all(|w| id(s, w).is_some())
-        })?;
-        let sessions: Vec<_> = windows
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                let toplevel = &state.toplevels[id(&state, w).unwrap_or_default()].0;
-                let source = sources.create_source(toplevel, qh, ());
-                copy.create_session(&source, copy::Options::empty(), qh, i)
-            })
-            .collect();
-        wait(&mut queue, &mut state, |s| {
-            s.formats.iter().all(|f| f.0 > 0 && f.2.is_some())
-        })?;
-        let mut captures = Vec::new();
-        for (session, &(w, h, format)) in sessions.iter().zip(&state.formats) {
-            let format = format.unwrap_or(Format::Argb8888); // known since the wait
-            let (buffer, file) = buffer(&shm, qh, w, h, format, &[])?;
-            let frame = session.create_frame(qh, ());
-            frame.attach_buffer(&buffer);
-            frame.damage_buffer(0, 0, w, h);
-            frame.capture();
-            captures.push((buffer, file, (w, h, format)));
-        }
-        state.pending = captures.len();
-        wait(&mut queue, &mut state, |s| s.pending == 0)?;
-        if state.failed {
-            return Err(io::Error::other("a window could not be captured"));
-        }
-        let mut snapshots = Vec::new();
-        for (capture, file, (mut w, mut h, format)) in captures {
-            let mut pixels = vec![0; (w * h * 4) as usize];
-            file.read_exact_at(&mut pixels, 0)?;
-            capture.destroy(); // copied out: its memory goes with the file
-            let mut levels = Vec::new();
-            for level in 0..=2 {
-                if level > 0 && w > 1 && h > 1 {
-                    pixels = half(&pixels, w, h);
-                    (w, h) = (w / 2, h / 2);
-                }
-                let padded = pad(&pixels, w, h, format == Format::Xrgb8888);
-                let m = 2 * MARGIN as i32;
-                let (snapshot, _) = buffer(&shm, qh, w + m, h + m, Format::Argb8888, &padded)?;
-                levels.push((snapshot, (w, h)));
+        // every screen: the layer's `enter` names the one it shows on
+        globals.contents().with_list(|list| {
+            for g in list.iter().filter(|g| g.interface == "wl_output") {
+                let _: wl_output::WlOutput = globals.registry().bind(g.name, 1, qh, ());
             }
-            snapshots.push(levels);
-        }
-
-        let surface = compositor.create_surface(qh, ());
+        });
+        let surface = found.compositor.create_surface(qh, ());
         let layer = layers.get_layer_surface(
             &surface,
             None,
@@ -156,47 +123,175 @@ impl Overlay {
         layer.set_anchor(layer_surface::Anchor::all());
         layer.set_exclusive_zone(-1);
         surface.commit();
+        let mut state = State::default();
         wait(&mut queue, &mut state, |s| s.configured.is_some())?;
         layer.ack_configure(state.configured.unwrap_or_default());
         // see-through: the wallpaper shows, the real windows are hidden
-        let (background, _) = buffer(&shm, qh, 1, 1, Format::Argb8888, &[0; 4])?;
-        surface.attach(Some(&background), 0, 0);
-        surface.damage_buffer(0, 0, 1, 1);
-        viewporter
+        let (background, _) = buffer(&found.shm, qh, 1, 1, Format::Argb8888, &[0; 4])?;
+        found
+            .viewporter
             .get_viewport(&surface, qh, ())
             .set_destination(screen.w, screen.h);
-
-        let thumbs = snapshots
-            .into_iter()
-            .zip(windows)
-            .map(|(levels, w)| {
-                let thumb = compositor.create_surface(qh, ());
-                Thumb {
-                    sub: subcompositor.get_subsurface(&thumb, &surface, qh, ()),
-                    viewport: viewporter.get_viewport(&thumb, qh, ()),
-                    surface: thumb,
-                    rect: [w.x - screen.x, w.y - screen.y, w.w, w.h].map(f64::from),
-                    levels,
-                    level: usize::MAX,
-                }
-            })
-            .collect();
-        state.shown = true;
         let mut overlay = Overlay {
             queue,
             state,
-            center: (f64::from(screen.w) / 2.0, f64::from(screen.h) / 2.0),
+            screen,
             surface,
-            thumbs,
+            background,
+            globals: found,
+            thumbs: Vec::new(),
         };
-        overlay.frame(1.0, 0, 0)?;
-        // on screen, over the real windows, before they hide
-        wait(&mut overlay.queue, &mut overlay.state, |s| s.shown)?;
+        overlay.cover(&overlay.background.clone())?;
         Ok(overlay)
     }
 
+    /// Covers the screen with a still of itself: windows moved meanwhile
+    /// are not seen, for compositors that only capture windows on screen.
+    pub fn freeze(&mut self) -> io::Result<()> {
+        let qh = &self.queue.handle();
+        wait(&mut self.queue, &mut self.state, |s| s.output.is_some())?;
+        let Some(output) = self.state.output.clone() else {
+            return Err(io::Error::other("no screen for the zoomed-out view"));
+        };
+        let source = self.globals.outputs.create_source(&output, qh, ());
+        let session = self
+            .globals
+            .copy
+            .create_session(&source, copy::Options::empty(), qh, Still);
+        wait(&mut self.queue, &mut self.state, |s| {
+            s.still.0 > 0 && s.still.2.is_some()
+        })?;
+        let (w, h, format) = self.state.still;
+        let (still, _) = buffer(
+            &self.globals.shm,
+            qh,
+            w,
+            h,
+            format.unwrap_or(Format::Argb8888),
+            &[],
+        )?;
+        self.copy(&session, &still, w, h);
+        self.state.pending = 1;
+        wait(&mut self.queue, &mut self.state, |s| s.pending == 0)?;
+        if self.state.failed {
+            return Err(io::Error::other("the screen could not be captured"));
+        }
+        self.cover(&still)
+    }
+
+    /// Snapshots `windows`, bottom first, at their place on the canvas:
+    /// every one, or none, as a window left out would hide without one.
+    pub fn capture(&mut self, windows: &[Window]) -> io::Result<()> {
+        let qh = &self.queue.handle();
+        self.state.formats = vec![(0, 0, None); windows.len()];
+        let id = |s: &State, w: &Window| s.toplevels.iter().position(|(_, id)| *id == w.id);
+        wait(&mut self.queue, &mut self.state, |s| {
+            windows.iter().all(|w| id(s, w).is_some())
+        })?;
+        let sessions: Vec<_> = windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let toplevel = &self.state.toplevels[id(&self.state, w).unwrap_or_default()].0;
+                let source = self.globals.toplevels.create_source(toplevel, qh, ());
+                self.globals
+                    .copy
+                    .create_session(&source, copy::Options::empty(), qh, i)
+            })
+            .collect();
+        wait(&mut self.queue, &mut self.state, |s| {
+            s.formats.iter().all(|f| f.0 > 0 && f.2.is_some())
+        })?;
+        let mut captures = Vec::new();
+        for (session, &(w, h, format)) in sessions.iter().zip(&self.state.formats) {
+            let format = format.unwrap_or(Format::Argb8888); // known since the wait
+            let (buffer, file) = buffer(&self.globals.shm, qh, w, h, format, &[])?;
+            self.copy(session, &buffer, w, h);
+            captures.push((buffer, file, (w, h, format)));
+        }
+        self.state.pending = captures.len();
+        // some compositors copy as the screen redraws: have it redraw
+        self.surface.damage_buffer(0, 0, 1, 1);
+        self.surface.commit();
+        wait(&mut self.queue, &mut self.state, |s| s.pending == 0)?;
+        if self.state.failed {
+            return Err(io::Error::other("a window could not be captured"));
+        }
+        for ((capture, file, (mut w, mut h, format)), window) in captures.into_iter().zip(windows) {
+            let mut pixels = vec![0; (w * h * 4) as usize];
+            file.read_exact_at(&mut pixels, 0)?;
+            capture.destroy(); // copied out: its memory goes with the file
+            let mut levels = Vec::new();
+            for level in 0..=2 {
+                if level > 0 && w > 1 && h > 1 {
+                    pixels = half(&pixels, w, h);
+                    (w, h) = (w / 2, h / 2);
+                }
+                let padded = pad(&pixels, w, h, format == Format::Xrgb8888);
+                let m = 2 * MARGIN as i32;
+                let (snapshot, _) = buffer(
+                    &self.globals.shm,
+                    qh,
+                    w + m,
+                    h + m,
+                    Format::Argb8888,
+                    &padded,
+                )?;
+                levels.push((snapshot, (w, h)));
+            }
+            let thumb = self.globals.compositor.create_surface(qh, ());
+            let (sx, sy) = (self.screen.x, self.screen.y);
+            self.thumbs.push(Thumb {
+                sub: self
+                    .globals
+                    .subcompositor
+                    .get_subsurface(&thumb, &self.surface, qh, ()),
+                viewport: self.globals.viewporter.get_viewport(&thumb, qh, ()),
+                surface: thumb,
+                rect: [window.x - sx, window.y - sy, window.w, window.h].map(f64::from),
+                levels,
+                level: usize::MAX,
+            });
+        }
+        Ok(())
+    }
+
+    /// The snapshots at their place, see-through around them, on screen:
+    /// over the real windows, before they hide.
+    pub fn show(&mut self) -> io::Result<()> {
+        self.surface.attach(Some(&self.background), 0, 0);
+        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        self.frame(1.0, 0, 0)?;
+        wait(&mut self.queue, &mut self.state, |s| s.shown)
+    }
+
+    /// Puts `buffer` under the snapshots, over the whole screen, and waits
+    /// till it is on screen.
+    fn cover(&mut self, buffer: &wl_buffer::WlBuffer) -> io::Result<()> {
+        self.surface.attach(Some(buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        self.state.shown = false;
+        self.surface.frame(&self.queue.handle(), ());
+        self.surface.commit();
+        wait(&mut self.queue, &mut self.state, |s| s.shown)
+    }
+
+    fn copy(
+        &self,
+        session: &session::ExtImageCopyCaptureSessionV1,
+        buffer: &wl_buffer::WlBuffer,
+        w: i32,
+        h: i32,
+    ) {
+        let frame = session.create_frame(&self.queue.handle(), ());
+        frame.attach_buffer(buffer);
+        frame.damage_buffer(0, 0, w, h);
+        frame.capture();
+    }
+
     /// Draws the canvas at `scale`, after the windows moved by `dx`, `dy`, if
-    /// Umbriel has shown the last frame: frames never queue up behind the screen.
+    /// the compositor has shown the last frame: frames never queue up behind
+    /// the screen.
     pub fn frame(&mut self, scale: f64, dx: i32, dy: i32) -> io::Result<()> {
         for t in &mut self.thumbs {
             t.rect[0] += f64::from(dx);
@@ -209,6 +304,10 @@ impl Overlay {
         if !self.state.shown {
             return Ok(());
         }
+        let center = (
+            f64::from(self.screen.w) / 2.0,
+            f64::from(self.screen.h) / 2.0,
+        );
         let level = ((1.0 / scale).log2().floor() as usize).min(2);
         for t in &mut self.thumbs {
             if level != t.level {
@@ -216,7 +315,7 @@ impl Overlay {
                 t.surface.attach(Some(&t.levels[level].0), 0, 0);
                 t.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
             }
-            let ([x, y, w, h], source) = place(t.rect, self.center, scale);
+            let ([x, y, w, h], source) = place(t.rect, center, scale);
             let [sx, sy, sw, sh] = to_buffer(source, (t.rect[2], t.rect[3]), t.levels[level].1);
             t.sub.set_position(x, y);
             t.viewport.set_source(sx, sy, sw, sh);
@@ -229,7 +328,7 @@ impl Overlay {
         self.queue.flush().map_err(io::Error::other)
     }
 
-    /// Waits until what was asked of Umbriel so far is on screen.
+    /// Waits until what was asked of the compositor so far is on screen.
     pub fn settle(&mut self) -> io::Result<()> {
         wait(&mut self.queue, &mut self.state, |s| s.shown)?;
         self.state.shown = false;
@@ -267,14 +366,14 @@ fn wait(
         if left.is_zero() {
             return Err(io::Error::new(
                 ErrorKind::TimedOut,
-                "umbriel did not answer",
+                "the compositor did not answer",
             ));
         }
         read(queue, left)?;
     }
 }
 
-/// Reads what came from Umbriel, waiting for it at most `timeout`.
+/// Reads what came from the compositor, waiting for it at most `timeout`.
 fn read(queue: &mut EventQueue<State>, timeout: Duration) -> io::Result<()> {
     let Some(guard) = queue.prepare_read() else {
         return Ok(()); // already read, waiting in the queue
@@ -325,7 +424,7 @@ fn buffer(
     Ok((buffer, file))
 }
 
-/// Clear pixels around each snapshot: Umbriel blends the window's edge with
+/// Clear pixels around each snapshot: the compositor blends the window's edge with
 /// them, so the edge sits between pixels and glides instead of stepping, the
 /// way games smooth the edges of sprites.
 const MARGIN: f64 = 2.0;
@@ -447,6 +546,44 @@ impl Dispatch<session::ExtImageCopyCaptureSessionV1, usize> for State {
     }
 }
 
+impl Dispatch<session::ExtImageCopyCaptureSessionV1, Still> for State {
+    fn event(
+        state: &mut State,
+        _: &session::ExtImageCopyCaptureSessionV1,
+        event: session::Event,
+        _: &Still,
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
+        match event {
+            session::Event::BufferSize { width, height } => {
+                (state.still.0, state.still.1) = (width as i32, height as i32);
+            }
+            session::Event::ShmFormat {
+                format: WEnum::Value(format @ (Format::Argb8888 | Format::Xrgb8888)),
+            } => {
+                state.still.2.get_or_insert(format);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for State {
+    fn event(
+        state: &mut State,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
+        if let wl_surface::Event::Enter { output } = event {
+            state.output = Some(output);
+        }
+    }
+}
+
 impl Dispatch<frame::ExtImageCopyCaptureFrameV1, ()> for State {
     fn event(
         state: &mut State,
@@ -509,7 +646,8 @@ delegate_noop!(State: wl_subcompositor::WlSubcompositor);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore wl_buffer::WlBuffer);
-delegate_noop!(State: ignore wl_surface::WlSurface);
+delegate_noop!(State: ignore wl_output::WlOutput);
+delegate_noop!(State: outputs::ExtOutputImageCaptureSourceManagerV1);
 delegate_noop!(State: wl_subsurface::WlSubsurface);
 delegate_noop!(State: wp_viewporter::WpViewporter);
 delegate_noop!(State: wp_viewport::WpViewport);

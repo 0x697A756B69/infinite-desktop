@@ -109,7 +109,7 @@ pub fn watch(dir: &Path) -> io::Result<File> {
     }
 }
 
-/// While grabbed, only this process reads the device: Umbriel sees none of its events.
+/// While grabbed, only this process reads the device: the compositor sees none of its events.
 pub fn grab(device: &File, on: bool) -> io::Result<()> {
     const EVIOCGRAB: c_ulong = 0x4004_4590;
     // SAFETY: the fd stays open as long as `device`; EVIOCGRAB takes an int.
