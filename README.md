@@ -1,6 +1,6 @@
 # infinite-desktop
 
-An infinite 2D canvas of floating windows for the Umbriel Wayland compositor. Instead of switching workspaces, you pan around one big desktop.
+An infinite 2D canvas of floating windows for the Umbriel and Hyprland (0.57 or later) Wayland compositors. Instead of switching workspaces, you pan around one big desktop. The compositor is found by itself: Hyprland when `HYPRLAND_INSTANCE_SIGNATURE` is set, Umbriel otherwise.
 
 It is a Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodscommits/hyprland-infinitie-desktop-v2), originally written in Python for Hyprland.
 
@@ -8,18 +8,18 @@ It is a Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodsco
 
 A small daemon watches your keyboards and mice and moves the floating windows of the active workspace:
 
-- **Super+Alt + mouse**: pan the whole canvas. It moves like a game camera: the canvas eases after the mouse and glides on a little when you let go. While panning, the mouse belongs to the daemon, so Umbriel sees no clicks or motion.
-- **Super+Alt + wheel**: zoom out to see more of the canvas, down to a quarter. Each window is shown as a snapshot, scaled by Umbriel around the screen center, over your wallpaper (the real windows hide meanwhile); panning still works, faster the further out you are. Letting go of the keys zooms back in where you panned to.
+- **Super+Alt + mouse**: pan the whole canvas. It moves like a game camera: the canvas eases after the mouse and glides on a little when you let go. While panning, the mouse belongs to the daemon, so the compositor sees no clicks or motion. Fullscreen and maximized windows stay put.
+- **Super+Alt + wheel**: zoom out to see more of the canvas, down to a quarter. Each window is shown as a snapshot, scaled by the compositor around the screen center, over your wallpaper (the real windows hide meanwhile); panning still works, faster the further out you are. Letting go of the keys zooms back in where you panned to.
 - **New windows on a canvas**: when every window of a workspace floats, an app that opens there tiled is floated onto a free spot of the canvas, and the canvas glides to bring it to the middle of the screen. Dialogs and fullscreen windows are left alone.
-- **Super+click drag**: Umbriel moves the window. When it reaches a screen edge, the rest of the canvas is pushed the other way.
+- **Super+click drag**: the compositor moves the window. When it reaches a screen edge, the rest of the canvas is pushed the other way.
 
-The rest are one-shot commands, meant to be bound to keys in Umbriel:
+The rest are one-shot commands, meant to be bound to keys:
 
 | Command | Effect |
 |---|---|
 | `navigate <dir>` | Focus the nearest window in that direction and pan it to the center |
 | `move <dir>` | Move the focused floating window; at the screen edge the canvas scrolls instead |
-| `move-tiled <dir>` | Same for a floating window, Umbriel's own move for a tiled one |
+| `move-tiled <dir>` | Same for a floating window, the compositor's own move for a tiled one |
 | `resize <dir>` | Grow (`right`, `down`) or shrink (`left`, `up`) the focused floating window |
 | `toggle` | Tile the workspace the way its canvas stands: columns left to right, windows above one another in the same column, each column as wide as its widest window (windows already tiled go at the end); or put the windows back where they were on the canvas (windows tiled since go on free spots) |
 | `spread` | Float every window of the workspace and scatter them in a loose random cloud around the focused one, which goes to the center: each window heads off in a random direction and stops at the first free spot, between `gap` and twice `gap` pixels from the others |
@@ -38,11 +38,13 @@ or use the flake's `packages.default` from your system configuration. Without Ni
 
 The daemon reads `/dev/input/event*` directly, so your user must be in the `input` group.
 
-Umbriel keeps at least a quarter of every floating window on screen, which stops the canvas at its edges. Build Umbriel with a patch that lifts that limit (the author's is `floating-offscreen.patch` in their NixOS configuration).
+On Umbriel: Umbriel keeps at least a quarter of every floating window on screen, which stops the canvas at its edges. Build Umbriel with a patch that lifts that limit (the author's is `floating-offscreen.patch` in their NixOS configuration).
+
+On Hyprland: nothing to patch, floating windows may leave the screen. Hyprland only captures windows that are on screen, so when you zoom out the daemon briefly covers the screen with a still of itself and brings the other windows in to capture them, then puts them back. If you set `ecosystem.enforce_permissions`, allow it: `hl.permission("<path to>/infinite-desktop", "screencopy", "allow")`. When you tile with `toggle`, the workspace switches to the scrolling layout, as on Umbriel.
 
 ## Setup with Home Manager
 
-The flake has a Home Manager module. Next to Umbriel's own module:
+The flake has a Home Manager module. With Umbriel, import it next to Umbriel's own module:
 
 ```nix
 imports = [ inputs.infinite-desktop.homeModules.default ];
@@ -56,15 +58,21 @@ programs.infinite-desktop = {
 
 It starts the daemon with Umbriel and binds the keys below. Set `keybinds.enable = false` to bind them yourself.
 
+With Hyprland, add `compositor = "hyprland";`: the module then writes `~/.config/hypr/infinite-desktop.lua` (the daemon at start and the keys), which you load from your `hyprland.lua`:
+
+```lua
+require("infinite-desktop")
+```
+
 ## Setup by hand
 
-Start the daemon with your session, for example from Umbriel's autostart. The optional argument is the pan speed:
+Start the daemon with your session, for example from Umbriel's autostart or Hyprland's `hyprland.start` event. The optional argument is the pan speed:
 
 ```sh
 infinite-desktop daemon 1.6
 ```
 
-Then bind the commands in Umbriel:
+Then bind the commands in your compositor:
 
 | Keys | Command |
 |---|---|
@@ -75,7 +83,7 @@ Then bind the commands in Umbriel:
 | Mod+G | `infinite-desktop spread` |
 | Mod+Alt+arrows (optional) | `infinite-desktop move-tiled <dir>` |
 
-For example `"Mod+Left" = "spawn infinite-desktop navigate left";` in Umbriel's keybinds.
+For example `"Mod+Left" = "spawn infinite-desktop navigate left";` in Umbriel's keybinds, or `hl.bind("SUPER + left", hl.dsp.exec_cmd("infinite-desktop navigate left"))` in `hyprland.lua`.
 
 ## Configuration
 
