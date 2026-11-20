@@ -11,31 +11,46 @@ self: {
 }: let
   cfg = config.programs.infinite-desktop;
   exe = "${cfg.package}/bin/infinite-desktop";
+  kb = cfg.keybinds;
+  # each "Mod" in a key combination becomes keybinds.modifier
+  withModifier = combo:
+    lib.concatStringsSep "+" (map (s:
+      if s == "Mod"
+      then kb.modifier
+      else s) (lib.splitString "+" combo));
+  # bind: null leaves the command unbound
+  bind = combo: command:
+    lib.optional (combo != null) {
+      combo = withModifier combo;
+      inherit command;
+    };
   arrows = mods: command:
-    map (key: {
-      inherit mods key;
-      command = "${command} ${lib.toLower key}";
-    }) ["Left" "Right" "Up" "Down"];
-  binds = lib.optionals cfg.keybinds.enable (
-    arrows "Mod" "navigate"
-    ++ arrows "Mod+Shift" "move"
-    ++ arrows "Mod+Ctrl" "resize"
-    ++ lib.optionals cfg.keybinds.moveTiled (arrows "Mod+Alt" "move-tiled")
-    ++ [
-      {
-        mods = "Mod";
-        key = "D";
-        command = "toggle";
-      }
-      {
-        mods = "Mod";
-        key = "G";
-        command = "spread";
-      }
-    ]
+    lib.concatMap (key: bind (lib.mapNullable (m: "${m}+${key}") mods) "${command} ${lib.toLower key}")
+    ["Left" "Right" "Up" "Down"];
+  binds = lib.optionals kb.enable (
+    arrows kb.navigate "navigate"
+    ++ arrows kb.move "move"
+    ++ arrows kb.resize "resize"
+    ++ arrows kb.moveTiled "move-tiled"
+    ++ bind kb.toggle "toggle"
+    ++ bind kb.spread "spread"
   );
-  # "Mod+Shift" → "SUPER + SHIFT"
-  hyprlandMods = lib.replaceStrings ["Mod" "Shift" "Ctrl" "Alt" "+"] ["SUPER" "SHIFT" "CTRL" "ALT" " + "];
+  # "Mod+Shift+Left" → "SUPER + SHIFT + left": modifiers in capitals, the key in lower case
+  hyprlandCombo = combo: let
+    parts = lib.splitString "+" combo;
+    mods = map (s:
+      if s == "Mod"
+      then "SUPER"
+      else lib.toUpper s) (lib.init parts);
+  in
+    lib.concatStringsSep " + " (mods ++ [(lib.toLower (lib.last parts))]);
+  combo = lib.types.nullOr lib.types.nonEmptyStr;
+  comboOption = default: description:
+    lib.mkOption {
+      type = combo;
+      inherit default;
+      description = "${description} Mod stands for keybinds.modifier; null leaves it unbound.";
+    };
 in {
   options.programs.infinite-desktop = {
     enable = lib.mkEnableOption "the infinite canvas";
@@ -63,9 +78,33 @@ in {
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Bind Mod+arrows (navigate), Mod+Shift+arrows (move), Mod+Ctrl+arrows (resize), Mod+D (toggle) and Mod+G (spread).";
+        description = "Bind the keys set by the other keybinds options; false binds none.";
       };
-      moveTiled = lib.mkEnableOption "Mod+Alt+arrows to move the focused window (move-tiled)";
+      modifier = lib.mkOption {
+        type = lib.types.nonEmptyStr;
+        default = "Mod";
+        example = "Alt";
+        description = ''
+          Replaces Mod in every key combination below. Mod is Super on both
+          compositors; with modifier = "Alt" and moveTiled = "Mod+Alt",
+          move-tiled becomes Alt+Alt+arrows, so give it its own keys.
+        '';
+      };
+      navigate = comboOption "Mod" "Modifiers for the arrows that focus the nearest window (navigate).";
+      move = comboOption "Mod+Shift" "Modifiers for the arrows that move the focused window (move).";
+      resize = comboOption "Mod+Ctrl" "Modifiers for the arrows that resize the focused window (resize).";
+      moveTiled =
+        comboOption null "Modifiers for the arrows that move the focused window among the tiles (move-tiled), for example Mod+Alt; true means Mod+Alt."
+        // {
+          # it was a boolean: true still means Mod+Alt
+          type = lib.types.coercedTo lib.types.bool (on:
+            if on
+            then "Mod+Alt"
+            else null)
+          combo;
+        };
+      toggle = comboOption "Mod+D" "Key combination that switches between canvas and tiling (toggle).";
+      spread = comboOption "Mod+G" "Key combination that spreads the windows apart (spread).";
     };
   };
 
@@ -82,7 +121,7 @@ in {
             hl.on("hyprland.start", function () hl.exec_cmd("${exe} daemon") end)
           ''
           + lib.concatMapStrings (b: ''
-            hl.bind("${hyprlandMods b.mods} + ${lib.toLower b.key}", hl.dsp.exec_cmd("${exe} ${b.command}"))
+            hl.bind("${hyprlandCombo b.combo}", hl.dsp.exec_cmd("${exe} ${b.command}"))
           '')
           binds;
       };
@@ -91,7 +130,7 @@ in {
     (lib.optionalAttrs (options ? programs.umbriel) (lib.mkIf (cfg.compositor == "umbriel") {
       programs.umbriel.settings = {
         general.autostart = ["${exe} daemon"];
-        keybinds = lib.listToAttrs (map (b: lib.nameValuePair "${b.mods}+${b.key}" "spawn ${exe} ${b.command}") binds);
+        keybinds = lib.listToAttrs (map (b: lib.nameValuePair b.combo "spawn ${exe} ${b.command}") binds);
       };
     }))
   ]);

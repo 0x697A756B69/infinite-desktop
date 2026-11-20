@@ -52,11 +52,26 @@ imports = [ inputs.infinite-desktop.homeModules.default ];
 programs.infinite-desktop = {
   enable = true;
   settings.speed = 1.6;        # written to config.json, see Configuration
-  # keybinds.moveTiled = true; # Mod+Alt+arrows, off by default
+  # keybinds.moveTiled = "Mod+Alt"; # off by default
 };
 ```
 
 It starts the daemon with Umbriel and binds the keys below. Set `keybinds.enable = false` to bind them yourself.
+
+The keys are options too. `keybinds.modifier` replaces Mod everywhere; `navigate`, `move`, `resize` and `moveTiled` take the modifiers for their arrows; `toggle` and `spread` take a whole key combination; `null` leaves a command unbound. Mod in these values follows `modifier`:
+
+```nix
+# everything on Alt, for example when Hyprland already uses Super+arrows
+programs.infinite-desktop.keybinds.modifier = "Alt";
+
+# or only move what clashes
+programs.infinite-desktop.keybinds = {
+  toggle = "Mod+T";
+  spread = null;
+};
+```
+
+With `modifier = "Alt"`, `moveTiled = "Mod+Alt"` becomes Alt+Alt+arrows: give it other keys, such as `"Super+Alt"`.
 
 With Hyprland, add `compositor = "hyprland";`: the module then writes `~/.config/hypr/infinite-desktop.lua` (the daemon at start and the keys), which you load from your `hyprland.lua`:
 
