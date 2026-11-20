@@ -4,6 +4,10 @@
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     flake-parts.url = "github:hercules-ci/flake-parts";
+    niri = {
+      url = "github:YaLTeR/niri";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs = inputs:
@@ -12,7 +16,11 @@
 
       flake.homeModules.default = import ./nix/home.nix inputs.self;
 
-      perSystem = {pkgs, ...}: {
+      perSystem = {
+        pkgs,
+        inputs',
+        ...
+      }: {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "infinite-desktop";
           version = "0.1.0";
@@ -25,6 +33,11 @@
             platforms = pkgs.lib.platforms.linux;
           };
         };
+
+        # niri with floating windows allowed fully off-screen, in fixed pixels.
+        packages.niri = inputs'.niri.packages.niri.overrideAttrs (o: {
+          patches = (o.patches or []) ++ [./nix/niri-floating-offscreen.patch];
+        });
 
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [cargo rustc clippy rustfmt rust-analyzer python3];

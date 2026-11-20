@@ -1,0 +1,86 @@
+diff --git a/src/layout/floating.rs b/src/layout/floating.rs
+index db2193a4..2b85533e 100644
+--- a/src/layout/floating.rs
++++ b/src/layout/floating.rs
+@@ -80,8 +80,10 @@ niri_render_elements! {
+ /// Extra per-tile data.
+ #[derive(Debug, Clone, Copy, PartialEq)]
+ struct Data {
+-    /// Position relative to the working area.
+-    pos: Point<f64, SizeFrac>,
++    /// Position in logical coordinates.
++    ///
++    /// infinite-desktop: fixed pixels, unaffected by the working area.
++    pos: Point<f64, Logical>,
+ 
+     /// Cached position in logical coordinates.
+     ///
+@@ -135,28 +137,8 @@ impl Data {
+     }
+ 
+     fn recompute_logical_pos(&mut self) {
+-        let mut logical_pos = Self::scale_by_working_area(self.working_area, self.pos);
+-
+-        // Make sure the window doesn't go too much off-screen. Numbers taken from Mutter.
+-        let min_on_screen_hor = f64::clamp(self.size.w / 4., 10., 75.);
+-        let min_on_screen_ver = f64::clamp(self.size.h / 4., 10., 75.);
+-        let max_off_screen_hor = f64::max(0., self.size.w - min_on_screen_hor);
+-        let max_off_screen_ver = f64::max(0., self.size.h - min_on_screen_ver);
+-
+-        logical_pos -= self.working_area.loc;
+-        logical_pos.x = f64::max(logical_pos.x, -max_off_screen_hor);
+-        logical_pos.y = f64::max(logical_pos.y, -max_off_screen_ver);
+-        logical_pos.x = f64::min(
+-            logical_pos.x,
+-            self.working_area.size.w - self.size.w + max_off_screen_hor,
+-        );
+-        logical_pos.y = f64::min(
+-            logical_pos.y,
+-            self.working_area.size.h - self.size.h + max_off_screen_ver,
+-        );
+-        logical_pos += self.working_area.loc;
+-
+-        self.logical_pos = logical_pos;
++        // infinite-desktop: floating windows may leave the screen entirely.
++        self.logical_pos = self.pos;
+     }
+ 
+     pub fn update_config(&mut self, working_area: Rectangle<f64, Logical>) {
+@@ -179,9 +161,7 @@ impl Data {
+     }
+ 
+     pub fn set_logical_pos(&mut self, logical_pos: Point<f64, Logical>) {
+-        self.pos = Self::logical_to_size_frac_in_working_area(self.working_area, logical_pos);
+-
+-        // This will clamp the logical position to the current working area.
++        self.pos = logical_pos;
+         self.recompute_logical_pos();
+     }
+ 
+@@ -540,7 +520,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
+             tile.floating_window_size = Some(size);
+         }
+         // Store the floating position.
+-        tile.floating_pos = Some(data.pos);
++        tile.floating_pos = Some(self.logical_to_size_frac(data.pos));
+ 
+         let width = ColumnWidth::Fixed(tile.tile_expected_or_current_size().w);
+         RemovedTile {
+@@ -982,7 +962,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
+         const MAX_F: f64 = 10000.;
+ 
+         match x {
+-            PositionChange::SetFixed(x) => pos.x = x + working_area_loc.x,
++            PositionChange::SetFixed(x) => pos.x = x,
+             PositionChange::SetProportion(prop) => {
+                 let prop = (prop / 100.).clamp(0., MAX_F);
+                 pos.x = available_width * prop + working_area_loc.x;
+@@ -995,7 +975,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
+             }
+         }
+         match y {
+-            PositionChange::SetFixed(y) => pos.y = y + working_area_loc.y,
++            PositionChange::SetFixed(y) => pos.y = y,
+             PositionChange::SetProportion(prop) => {
+                 let prop = (prop / 100.).clamp(0., MAX_F);
+                 pos.y = available_height * prop + working_area_loc.y;

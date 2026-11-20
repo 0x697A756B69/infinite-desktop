@@ -27,14 +27,18 @@ impl Default for Config {
     }
 }
 
-/// `$XDG_CONFIG_HOME/infinite-desktop/config.json`; a missing file gives the defaults.
-pub fn load() -> io::Result<Config> {
-    let dir = env::var_os("XDG_CONFIG_HOME")
+/// `$XDG_CONFIG_HOME`, else `~/.config`.
+pub fn dir() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_default();
-    let path = dir.join("infinite-desktop/config.json");
+        .unwrap_or_default()
+}
+
+/// `$XDG_CONFIG_HOME/infinite-desktop/config.json`; a missing file gives the defaults.
+pub fn load() -> io::Result<Config> {
+    let path = dir().join("infinite-desktop/config.json");
     match fs::read_to_string(&path) {
         Ok(text) => parse(&text).map_err(|e| io::Error::other(format!("{}: {e}", path.display()))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Config::default()),

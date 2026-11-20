@@ -1,6 +1,7 @@
 //! What the daemon and the commands ask of a compositor, and the one in use.
 
 pub mod hyprland;
+pub mod niri;
 pub mod umbriel;
 
 use crate::logic::{Action, Screen, Window};
@@ -39,10 +40,13 @@ pub enum Animation {
 }
 
 /// A connection to the compositor in use: Hyprland when its instance is set,
-/// else Umbriel.
+/// else niri when its socket is, else Umbriel.
 pub fn open() -> io::Result<Box<dyn Compositor>> {
     if hyprland::Conn::running() {
         return Ok(Box::new(hyprland::Conn::open()?));
+    }
+    if niri::Conn::running() {
+        return Ok(Box::new(niri::Conn::open()?));
     }
     Ok(Box::new(umbriel::Conn::open()?))
 }
@@ -51,6 +55,9 @@ pub fn open() -> io::Result<Box<dyn Compositor>> {
 pub fn watch() -> io::Result<Box<dyn Compositor>> {
     if hyprland::Conn::running() {
         return Ok(Box::new(hyprland::Conn::watch()?));
+    }
+    if niri::Conn::running() {
+        return Ok(Box::new(niri::Conn::watch()?));
     }
     Ok(Box::new(umbriel::Conn::watch()?))
 }
