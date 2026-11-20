@@ -1,7 +1,8 @@
 # Home Manager module: starts the daemon with the compositor, binds its keys
 # and writes its config file. For Umbriel it needs Umbriel's own Home Manager
 # module; for Hyprland it writes ~/.config/hypr/infinite-desktop.lua, loaded
-# with require("infinite-desktop") from hyprland.lua.
+# with require("infinite-desktop") from hyprland.lua; for niri it writes
+# ~/.config/niri/infinite-desktop.kdl, included at the end of config.kdl.
 self: {
   config,
   options,
@@ -61,7 +62,7 @@ in {
       description = "The infinite-desktop package.";
     };
     compositor = lib.mkOption {
-      type = lib.types.enum ["umbriel" "hyprland"];
+      type = lib.types.enum ["umbriel" "hyprland" "niri"];
       default = "umbriel";
       description = "Where to start the daemon and bind the keys.";
     };
@@ -85,8 +86,8 @@ in {
         default = "Mod";
         example = "Alt";
         description = ''
-          Replaces Mod in every key combination below. Mod is Super on both
-          compositors; with modifier = "Alt" and moveTiled = "Mod+Alt",
+          Replaces Mod in every key combination below. Mod is Super on every
+          compositor; with modifier = "Alt" and moveTiled = "Mod+Alt",
           move-tiled becomes Alt+Alt+arrows, so give it its own keys.
         '';
       };
@@ -124,6 +125,20 @@ in {
             hl.bind("${hyprlandCombo b.combo}", hl.dsp.exec_cmd("${exe} ${b.command}"))
           '')
           binds;
+      };
+      xdg.configFile."niri/infinite-desktop.kdl" = lib.mkIf (cfg.compositor == "niri") {
+        text =
+          ''
+            // infinite-desktop: end your config.kdl with include optional=true "infinite-desktop.kdl"
+            spawn-at-startup "${exe}" "daemon"
+            binds {
+          ''
+          + lib.concatMapStrings (b: "    ${b.combo} { spawn ${lib.concatMapStringsSep " " builtins.toJSON ([exe] ++ lib.splitString " " b.command)}; }\n")
+          binds
+          + ''
+            }
+            include optional=true "infinite-desktop-animations.kdl"
+          '';
       };
     }
     # only with Umbriel's module, so that Hyprland users need not have it

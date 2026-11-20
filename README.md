@@ -1,6 +1,6 @@
 # infinite-desktop
 
-An infinite 2D canvas of floating windows for the Umbriel and Hyprland (0.57 or later) Wayland compositors. Instead of switching workspaces, you pan around one big desktop. The compositor is found by itself: Hyprland when `HYPRLAND_INSTANCE_SIGNATURE` is set, Umbriel otherwise.
+An infinite 2D canvas of floating windows for the Umbriel and Hyprland (0.57 or later) Wayland compositors. Instead of switching workspaces, you pan around one big desktop. The compositor is found by itself: Hyprland when `HYPRLAND_INSTANCE_SIGNATURE` is set, then niri when `NIRI_SOCKET` is set, Umbriel otherwise.
 
 It is a Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodscommits/hyprland-infinitie-desktop-v2), originally written in Python for Hyprland.
 
@@ -42,6 +42,8 @@ On Umbriel: Umbriel keeps at least a quarter of every floating window on screen,
 
 On Hyprland: nothing to patch, floating windows may leave the screen. Hyprland only captures windows that are on screen, so when you zoom out the daemon briefly covers the screen with a still of itself and brings the other windows in to capture them, then puts them back. If you set `ecosystem.enforce_permissions`, allow it: `hl.permission("<path to>/infinite-desktop", "screencopy", "allow")`. When you tile with `toggle`, the workspace switches to the scrolling layout, as on Umbriel.
 
+On niri: you need niri from git with a patch, both provided by this flake as `packages.niri`. Released niri (26.04) cannot capture a single window, and it keeps floating windows on screen and moves them when the screen's free area changes; the patch lets them leave the screen and keeps their positions fixed. On NixOS: `programs.niri.package = infinite-desktop.packages.${system}.niri;`. When you zoom out, the floating windows go briefly to a workspace named `infinite-desktop`, so you may see it appear in your bar.
+
 ## Setup with Home Manager
 
 The flake has a Home Manager module. With Umbriel, import it next to Umbriel's own module:
@@ -79,9 +81,17 @@ With Hyprland, add `compositor = "hyprland";`: the module then writes `~/.config
 require("infinite-desktop")
 ```
 
+With niri, add `compositor = "niri";`: the module writes `~/.config/niri/infinite-desktop.kdl` (the daemon at start and the keys). End your `config.kdl` with:
+
+```kdl
+include optional=true "infinite-desktop.kdl"
+```
+
+It has to be the last line: includes apply in order, so the daemon's animation settings win over yours, and a key you already bound is replaced by ours. With niri-flake, `programs.niri.settings` has no way to add this line: write the config as a string in `programs.niri.config`, ending with it.
+
 ## Setup by hand
 
-Start the daemon with your session, for example from Umbriel's autostart or Hyprland's `hyprland.start` event. The optional argument is the pan speed:
+Start the daemon with your session, for example from Umbriel's autostart, Hyprland's `hyprland.start` event or niri's `spawn-at-startup`. The optional argument is the pan speed:
 
 ```sh
 infinite-desktop daemon 1.6
@@ -98,7 +108,7 @@ Then bind the commands in your compositor:
 | Mod+G | `infinite-desktop spread` |
 | Mod+Alt+arrows (optional) | `infinite-desktop move-tiled <dir>` |
 
-For example `"Mod+Left" = "spawn infinite-desktop navigate left";` in Umbriel's keybinds, or `hl.bind("SUPER + left", hl.dsp.exec_cmd("infinite-desktop navigate left"))` in `hyprland.lua`.
+For example `"Mod+Left" = "spawn infinite-desktop navigate left";` in Umbriel's keybinds, `hl.bind("SUPER + left", hl.dsp.exec_cmd("infinite-desktop navigate left"))` in `hyprland.lua`, or `Mod+Left { spawn "infinite-desktop" "navigate" "left"; }` in niri's `binds`.
 
 ## Configuration
 
