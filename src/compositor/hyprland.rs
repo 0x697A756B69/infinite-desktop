@@ -210,6 +210,14 @@ impl Compositor for Conn {
         self.listed = true;
         self.windows()
     }
+
+    /// Those on the stash: `ShowDesktop` alone would hide the others instead.
+    fn show_hidden(&mut self) -> io::Result<()> {
+        if self.windows()?.iter().any(|w| w.workspace == STASH) {
+            self.send(&[Action::ShowDesktop])?;
+        }
+        Ok(())
+    }
 }
 
 fn windows_from(clients: Value) -> io::Result<Vec<Window>> {
