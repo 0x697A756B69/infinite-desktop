@@ -26,6 +26,11 @@ pub trait Compositor {
     fn send(&mut self, actions: &[Action]) -> io::Result<()>;
     /// Every window, at the next change to any of them: on a `watch` connection.
     fn next_windows(&mut self) -> io::Result<Vec<Window>>;
+    /// Brings back the windows that a daemon killed while zoomed out left
+    /// hidden, when the compositor can tell which they are.
+    fn show_hidden(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// Whether it can capture a window off screen, for the zoomed-out view.
     fn captures_offscreen(&self) -> bool {
         true

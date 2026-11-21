@@ -223,6 +223,15 @@ impl Compositor for Conn {
         Ok(())
     }
 
+    /// Those on the stash: `ShowDesktop` alone would hide the others instead.
+    fn show_hidden(&mut self) -> io::Result<()> {
+        let workspaces: Vec<Workspace> = serde_json::from_value(self.get("Workspaces")?)?;
+        for request in bring_back(&self.windows()?, &workspaces)? {
+            self.request(request)?;
+        }
+        Ok(())
+    }
+
     /// The first call answers at once: the list to start from.
     fn next_windows(&mut self) -> io::Result<Vec<Window>> {
         if self.listed {
@@ -349,41 +358,59 @@ fn action(action: &Action, offsets: &Offsets, width: i32) -> io::Result<Value> {
 /// the screen, named while it holds them: nothing to remember, and a stash
 /// left by a killed daemon is found by its name.
 fn show_desktop(windows: &[Window], workspaces: &[Workspace]) -> io::Result<Vec<Value>> {
-    let active = workspaces
-        .iter()
-        .find(|w| w.is_focused)
-        .ok_or_else(|| io::Error::other("no focused workspace"))?;
-    let on = |workspace: u64| {
-        let workspace = workspace.to_string();
-        windows.iter().filter(move |w| w.workspace == workspace)
-    };
-    let to = |window: &Window, reference: Value| -> io::Result<Value> {
-        Ok(json!({"Action": {"MoveWindowToWorkspace": {
-            "window_id": id(&window.id)?, "reference": reference, "focus": false}}}))
-    };
-    let stash = workspaces.iter().find(|w| w.name.as_deref() == Some(STASH));
-    let mut requests = Vec::new();
-    if let Some(stash) = stash.filter(|s| on(s.id).next().is_some()) {
-        for window in on(stash.id) {
-            requests.push(to(window, json!({"Id": active.id}))?);
-        }
-        requests.push(json!({"Action": {"UnsetWorkspaceName": {"reference": {"Name": STASH}}}}));
+    let mut requests = bring_back(windows, workspaces)?;
+    if !requests.is_empty() {
         return Ok(requests);
     }
-    for window in on(active.id).filter(|w| w.floating) {
-        requests.push(to(window, json!({ "Name": STASH }))?);
+    let active = focused(workspaces)?;
+    for window in on(windows, active.id).filter(|w| w.floating) {
+        requests.push(moved_to(window, json!({ "Name": STASH }))?);
     }
-    if stash.is_none() && !requests.is_empty() {
+    let stash = workspaces.iter().any(|w| w.name.as_deref() == Some(STASH));
+    if !stash && !requests.is_empty() {
         let empty = workspaces
             .iter()
             .filter(|w| w.id != active.id && w.output == active.output && w.name.is_none())
-            .find(|w| on(w.id).next().is_none())
+            .find(|w| on(windows, w.id).next().is_none())
             .ok_or_else(|| io::Error::other("no empty workspace"))?;
         let name =
             json!({"Action": {"SetWorkspaceName": {"name": STASH, "workspace": {"Id": empty.id}}}});
         requests.insert(0, name);
     }
     Ok(requests)
+}
+
+/// The windows on the stash back to the focused workspace, and the stash
+/// unnamed; nothing when there are none.
+fn bring_back(windows: &[Window], workspaces: &[Workspace]) -> io::Result<Vec<Value>> {
+    let active = focused(workspaces)?;
+    let Some(stash) = workspaces.iter().find(|w| w.name.as_deref() == Some(STASH)) else {
+        return Ok(Vec::new());
+    };
+    let mut requests = on(windows, stash.id)
+        .map(|w| moved_to(w, json!({"Id": active.id})))
+        .collect::<io::Result<Vec<_>>>()?;
+    if !requests.is_empty() {
+        requests.push(json!({"Action": {"UnsetWorkspaceName": {"reference": {"Name": STASH}}}}));
+    }
+    Ok(requests)
+}
+
+fn focused(workspaces: &[Workspace]) -> io::Result<&Workspace> {
+    workspaces
+        .iter()
+        .find(|w| w.is_focused)
+        .ok_or_else(|| io::Error::other("no focused workspace"))
+}
+
+fn on(windows: &[Window], workspace: u64) -> impl Iterator<Item = &Window> {
+    let workspace = workspace.to_string();
+    windows.iter().filter(move |w| w.workspace == workspace)
+}
+
+fn moved_to(window: &Window, reference: Value) -> io::Result<Value> {
+    Ok(json!({"Action": {"MoveWindowToWorkspace": {
+        "window_id": id(&window.id)?, "reference": reference, "focus": false}}}))
 }
 
 /// The file the daemon turns niri's animations off in, included at the end
@@ -631,6 +658,26 @@ mod tests {
                 json!({"Action": {"UnsetWorkspaceName": {"reference": {"Name": "infinite-desktop"}}}}),
             ]
         );
+    }
+
+    #[test]
+    fn bring_back_only_empties_a_stash() {
+        let workspaces = [
+            workspace(1, None, "DP-1", true),
+            workspace(2, Some("infinite-desktop"), "DP-1", false),
+        ];
+        let windows = [on("4", "2", true), on("5", "1", true)];
+        assert_eq!(
+            bring_back(&windows, &workspaces).unwrap(),
+            [
+                moved(4, json!({"Id": 1})),
+                json!({"Action": {"UnsetWorkspaceName": {"reference": {"Name": "infinite-desktop"}}}}),
+            ]
+        );
+        // an empty stash, or none: the floating windows stay
+        let none = Vec::<Value>::new();
+        assert_eq!(bring_back(&windows[1..], &workspaces).unwrap(), none);
+        assert_eq!(bring_back(&windows, &workspaces[..1]).unwrap(), none);
     }
 
     #[test]

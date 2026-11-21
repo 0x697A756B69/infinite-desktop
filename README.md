@@ -1,6 +1,6 @@
 # infinite-desktop
 
-An infinite 2D canvas of floating windows for the Umbriel and Hyprland (0.57 or later) Wayland compositors. Instead of switching workspaces, you pan around one big desktop. The compositor is found by itself: Hyprland when `HYPRLAND_INSTANCE_SIGNATURE` is set, then niri when `NIRI_SOCKET` is set, Umbriel otherwise.
+An infinite 2D canvas of floating windows for the Umbriel, Hyprland (0.57 or later) and niri (from git, patched) Wayland compositors. Instead of switching workspaces, you pan around one big desktop. The compositor is found by itself: Hyprland when `HYPRLAND_INSTANCE_SIGNATURE` is set, then niri when `NIRI_SOCKET` is set, Umbriel otherwise.
 
 It is a Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodscommits/hyprland-infinitie-desktop-v2), originally written in Python for Hyprland.
 
@@ -42,7 +42,7 @@ On Umbriel: Umbriel keeps at least a quarter of every floating window on screen,
 
 On Hyprland: nothing to patch, floating windows may leave the screen. Hyprland only captures windows that are on screen, so when you zoom out the daemon briefly covers the screen with a still of itself and brings the other windows in to capture them, then puts them back. If you set `ecosystem.enforce_permissions`, allow it: `hl.permission("<path to>/infinite-desktop", "screencopy", "allow")`. When you tile with `toggle`, the workspace switches to the scrolling layout, as on Umbriel.
 
-On niri: you need niri from git with a patch, both provided by this flake as `packages.niri`. Released niri (26.04) cannot capture a single window, and it keeps floating windows on screen and moves them when the screen's free area changes; the patch lets them leave the screen and keeps their positions fixed. On NixOS: `programs.niri.package = infinite-desktop.packages.${system}.niri;`. When you zoom out, the floating windows go briefly to a workspace named `infinite-desktop`, so you may see it appear in your bar.
+On niri: you need niri from git with a patch, both provided by this flake as `packages.niri`. Released niri (26.04) cannot capture a single window, and it keeps floating windows on screen and moves them when the screen's free area changes; the patch lets them leave the screen and keeps their positions fixed. On NixOS: `programs.niri.package = infinite-desktop.packages.${system}.niri;`. When you zoom out, the floating windows go briefly to a workspace named `infinite-desktop`, so you may see it appear in your bar; if the daemon dies meanwhile, it brings them back when it starts again.
 
 ## Setup with Home Manager
 

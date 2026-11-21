@@ -86,7 +86,7 @@ impl Mods {
 pub fn run(speed: f64, pan: &[Modifier], gap: i32) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     let watch = input::watch(Path::new("/dev/input"))?;
-    restore_animation(); // in case the daemon died mid-pan
+    restore(); // in case the daemon died mid-pan or zoomed out
     let mice = Mice::default();
     let copies = mice.clone();
     let windows = tx.clone();
@@ -109,7 +109,7 @@ pub fn run(speed: f64, pan: &[Modifier], gap: i32) -> io::Result<()> {
             Ok(Msg::Track(id)) => {
                 if let Err(e) = glide_to(&rx, &mut mods, &id, &mut track) {
                     eprintln!("infinite-desktop: {e}");
-                    restore_animation();
+                    restore();
                 }
                 if !mods.active() {
                     continue; // a gesture cut the glide short: it starts below
@@ -119,7 +119,7 @@ pub fn run(speed: f64, pan: &[Modifier], gap: i32) -> io::Result<()> {
         }
         if let Err(e) = gesture(&rx, &mut mods, &mice, speed, &mut track) {
             eprintln!("infinite-desktop: {e}");
-            restore_animation();
+            restore();
         }
         grab(&mice, false); // even when the gesture failed mid-pan
     }
@@ -419,12 +419,14 @@ fn shift(
         .collect())
 }
 
-/// Gives the compositor its animations back after a gesture that failed mid-pan.
-/// Usually nothing was turned off: an error then is nothing to report.
-fn restore_animation() {
+/// Gives the compositor its animations and hidden windows back after a gesture
+/// or a daemon that died half way. Usually nothing was turned off or hidden:
+/// an error then is nothing to report.
+fn restore() {
     if let Ok(mut c) = compositor::open() {
         let _ = c.animate(Animation::Moves, true);
         let _ = c.animate(Animation::Layers, true);
+        let _ = c.show_hidden();
     }
 }
 
