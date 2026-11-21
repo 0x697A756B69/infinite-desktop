@@ -2,6 +2,7 @@
 
 pub mod hyprland;
 pub mod niri;
+pub mod sway;
 pub mod umbriel;
 
 use crate::logic::{Action, Screen, Window};
@@ -31,6 +32,11 @@ pub trait Compositor {
     fn show_hidden(&mut self) -> io::Result<()> {
         Ok(())
     }
+    /// Gives the windows that just floated their size on the canvas, by id,
+    /// when the compositor forgets it while they tile.
+    fn restore_sizes(&mut self, _sizes: &[(String, i32, i32)]) -> io::Result<()> {
+        Ok(())
+    }
     /// Whether it can capture a window off screen, for the zoomed-out view.
     fn captures_offscreen(&self) -> bool {
         true
@@ -45,13 +51,16 @@ pub enum Animation {
 }
 
 /// A connection to the compositor in use: Hyprland when its instance is set,
-/// else niri when its socket is, else Umbriel.
+/// else niri when its socket is, else sway when its socket is, else Umbriel.
 pub fn open() -> io::Result<Box<dyn Compositor>> {
     if hyprland::Conn::running() {
         return Ok(Box::new(hyprland::Conn::open()?));
     }
     if niri::Conn::running() {
         return Ok(Box::new(niri::Conn::open()?));
+    }
+    if sway::Conn::running() {
+        return Ok(Box::new(sway::Conn::open()?));
     }
     Ok(Box::new(umbriel::Conn::open()?))
 }
@@ -63,6 +72,9 @@ pub fn watch() -> io::Result<Box<dyn Compositor>> {
     }
     if niri::Conn::running() {
         return Ok(Box::new(niri::Conn::watch()?));
+    }
+    if sway::Conn::running() {
+        return Ok(Box::new(sway::Conn::watch()?));
     }
     Ok(Box::new(umbriel::Conn::watch()?))
 }

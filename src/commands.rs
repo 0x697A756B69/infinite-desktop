@@ -77,7 +77,22 @@ pub fn toggle(gap: i32) -> io::Result<()> {
         .filter(|w| w.workspace == workspace && !w.floating && !positions.contains_key(&w.id))
         .collect();
     actions.extend(new.iter().map(|w| logic::toggle_floating(w)));
-    conn.send(&actions)?;
+    // the moves after the sizes, which a compositor may have to give back
+    let (moves, floats): (Vec<Action>, Vec<Action>) = actions
+        .into_iter()
+        .partition(|a| matches!(a, Action::MoveTo { .. }));
+    conn.send(&floats)?;
+    let sizes: Vec<(String, i32, i32)> = floats
+        .iter()
+        .filter_map(|a| match a {
+            Action::ToggleFloating { window } => {
+                positions.get(window).map(|p| (window.clone(), p.w, p.h))
+            }
+            _ => None,
+        })
+        .collect();
+    conn.restore_sizes(&sizes)?;
+    conn.send(&moves)?;
     let mut windows = conn.windows()?; // their floating sizes
     windows.retain(|w| w.workspace == workspace);
     let (new, others): (Vec<Window>, Vec<Window>) = windows

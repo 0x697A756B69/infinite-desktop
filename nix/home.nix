@@ -2,7 +2,9 @@
 # and writes its config file. For Umbriel it needs Umbriel's own Home Manager
 # module; for Hyprland it writes ~/.config/hypr/infinite-desktop.lua, loaded
 # with require("infinite-desktop") from hyprland.lua; for niri it writes
-# ~/.config/niri/infinite-desktop.kdl, included at the end of config.kdl.
+# ~/.config/niri/infinite-desktop.kdl, included at the end of config.kdl; for
+# sway it writes ~/.config/sway/infinite-desktop, included at the end of its
+# config (by itself with Home Manager's sway module).
 self: {
   config,
   options,
@@ -45,6 +47,23 @@ self: {
       else lib.toUpper s) (lib.init parts);
   in
     lib.concatStringsSep " + " (mods ++ [(lib.toLower (lib.last parts))]);
+  # "Mod+D" → "Mod4+d": Mod is Mod4 (Super), a letter in lower case
+  swayCombo = combo: let
+    parts = lib.splitString "+" combo;
+    mods = map (s:
+      if s == "Mod"
+      then "Mod4"
+      else s) (lib.init parts);
+    key = lib.last parts;
+  in
+    lib.concatStringsSep "+" (mods
+      ++ [
+        (
+          if lib.stringLength key == 1
+          then lib.toLower key
+          else key
+        )
+      ]);
   combo = lib.types.nullOr lib.types.nonEmptyStr;
   comboOption = default: description:
     lib.mkOption {
@@ -62,7 +81,7 @@ in {
       description = "The infinite-desktop package.";
     };
     compositor = lib.mkOption {
-      type = lib.types.enum ["umbriel" "hyprland" "niri"];
+      type = lib.types.enum ["umbriel" "hyprland" "niri" "sway"];
       default = "umbriel";
       description = "Where to start the daemon and bind the keys.";
     };
@@ -141,6 +160,18 @@ in {
           '';
       };
     }
+    (lib.mkIf (cfg.compositor == "sway") {
+      xdg.configFile."sway/infinite-desktop".text =
+        ''
+          # infinite-desktop: end your sway config with include ~/.config/sway/infinite-desktop
+          exec ${exe} daemon
+        ''
+        + lib.concatMapStrings (b: "bindsym ${swayCombo b.combo} exec ${exe} ${b.command}\n") binds;
+    })
+    # Home Manager's sway module writes the config: the include goes at its end
+    (lib.optionalAttrs (options ? wayland.windowManager.sway) (lib.mkIf (cfg.compositor == "sway") {
+      wayland.windowManager.sway.extraConfig = lib.mkAfter "include ~/.config/sway/infinite-desktop";
+    }))
     # only with Umbriel's module, so that Hyprland users need not have it
     (lib.optionalAttrs (options ? programs.umbriel) (lib.mkIf (cfg.compositor == "umbriel") {
       programs.umbriel.settings = {
