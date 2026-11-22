@@ -4,7 +4,8 @@
 # with require("infinite-desktop") from hyprland.lua; for niri it writes
 # ~/.config/niri/infinite-desktop.kdl, included at the end of config.kdl; for
 # sway it writes ~/.config/sway/infinite-desktop, included at the end of its
-# config (by itself with Home Manager's sway module).
+# config (by itself with Home Manager's sway module); for mango it writes
+# ~/.config/mango/infinite-desktop.conf, sourced at the top of its config.
 self: {
   config,
   options,
@@ -64,6 +65,14 @@ self: {
           else key
         )
       ]);
+  # "Mod+Shift+Left" → "SUPER+SHIFT,Left": modifiers in capitals, NONE without any
+  mangoCombo = combo: let
+    parts = lib.splitString "+" combo;
+    mods = map (s:
+      if s == "Mod"
+      then "SUPER"
+      else lib.toUpper s) (lib.init parts);
+  in "${if mods == [] then "NONE" else lib.concatStringsSep "+" mods},${lib.last parts}";
   combo = lib.types.nullOr lib.types.nonEmptyStr;
   comboOption = default: description:
     lib.mkOption {
@@ -81,7 +90,7 @@ in {
       description = "The infinite-desktop package.";
     };
     compositor = lib.mkOption {
-      type = lib.types.enum ["umbriel" "hyprland" "niri" "sway"];
+      type = lib.types.enum ["umbriel" "hyprland" "niri" "sway" "mango"];
       default = "umbriel";
       description = "Where to start the daemon and bind the keys.";
     };
@@ -167,6 +176,14 @@ in {
           exec ${exe} daemon
         ''
         + lib.concatMapStrings (b: "bindsym ${swayCombo b.combo} exec ${exe} ${b.command}\n") binds;
+    })
+    (lib.mkIf (cfg.compositor == "mango") {
+      xdg.configFile."mango/infinite-desktop.conf".text =
+        ''
+          # infinite-desktop: start your mango config with source=~/.config/mango/infinite-desktop.conf
+          exec_once=${exe} daemon
+        ''
+        + lib.concatMapStrings (b: "bind=${mangoCombo b.combo},spawn,${exe} ${b.command}\n") binds;
     })
     # Home Manager's sway module writes the config: the include goes at its end
     (lib.optionalAttrs (options ? wayland.windowManager.sway) (lib.mkIf (cfg.compositor == "sway") {

@@ -1,6 +1,7 @@
 //! What the daemon and the commands ask of a compositor, and the one in use.
 
 pub mod hyprland;
+pub mod mango;
 pub mod niri;
 pub mod sway;
 pub mod umbriel;
@@ -51,7 +52,8 @@ pub enum Animation {
 }
 
 /// A connection to the compositor in use: Hyprland when its instance is set,
-/// else niri when its socket is, else sway when its socket is, else Umbriel.
+/// else niri when its socket is, else sway when its socket is, else mango
+/// when its socket is, else Umbriel.
 pub fn open() -> io::Result<Box<dyn Compositor>> {
     if hyprland::Conn::running() {
         return Ok(Box::new(hyprland::Conn::open()?));
@@ -61,6 +63,9 @@ pub fn open() -> io::Result<Box<dyn Compositor>> {
     }
     if sway::Conn::running() {
         return Ok(Box::new(sway::Conn::open()?));
+    }
+    if mango::Conn::running() {
+        return Ok(Box::new(mango::Conn::open()?));
     }
     Ok(Box::new(umbriel::Conn::open()?))
 }
@@ -75,6 +80,9 @@ pub fn watch() -> io::Result<Box<dyn Compositor>> {
     }
     if sway::Conn::running() {
         return Ok(Box::new(sway::Conn::watch()?));
+    }
+    if mango::Conn::running() {
+        return Ok(Box::new(mango::Conn::watch()?));
     }
     Ok(Box::new(umbriel::Conn::watch()?))
 }

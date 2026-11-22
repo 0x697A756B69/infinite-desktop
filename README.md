@@ -1,6 +1,6 @@
 # infinite-desktop
 
-An infinite 2D canvas of floating windows for the Umbriel, Hyprland (0.57 or later), niri (from git, patched) and sway (1.11 or later) Wayland compositors. Instead of switching workspaces, you pan around one big desktop. The compositor is found by itself: Hyprland when `HYPRLAND_INSTANCE_SIGNATURE` is set, then niri when `NIRI_SOCKET` is set, then sway when `SWAYSOCK` is set, Umbriel otherwise.
+An infinite 2D canvas of floating windows for the Umbriel, Hyprland (0.57 or later), niri (from git, patched), sway (1.11 or later) and mango (0.18 or later) Wayland compositors. Instead of switching workspaces, you pan around one big desktop. The compositor is found by itself: Hyprland when `HYPRLAND_INSTANCE_SIGNATURE` is set, then niri when `NIRI_SOCKET` is set, then sway when `SWAYSOCK` is set, then mango when `MANGO_INSTANCE_SIGNATURE` is set, Umbriel otherwise.
 
 It is a Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodscommits/hyprland-infinitie-desktop-v2), originally written in Python for Hyprland.
 
@@ -45,6 +45,8 @@ On Hyprland: nothing to patch, floating windows may leave the screen. Hyprland o
 On niri: you need niri from git with a patch, both provided by this flake as `packages.niri`. Released niri (26.04) cannot capture a single window, and it keeps floating windows on screen and moves them when the screen's free area changes; the patch lets them leave the screen and keeps their positions fixed. On NixOS: `programs.niri.package = infinite-desktop.packages.${system}.niri;`. When you zoom out, the floating windows go briefly to a workspace named `infinite-desktop`, so you may see it appear in your bar; if the daemon dies meanwhile, it brings them back when it starts again.
 
 On sway: nothing to patch, floating windows may leave the screen. sway tiles its own way, so `toggle` turns the canvas into sway columns side by side, all on the screen, each as wide as it was on the canvas in proportion, the windows that overlapped stacked in one column; it keeps your workspace layout. sway forgets the size of a window once it tiles: going back to the canvas, the daemon gives each window its size again. As on niri, the zoomed-out view hides the floating windows on a workspace named `infinite-desktop`. With several screens, a window panned past the edge of one onto another goes to that screen's workspace, as sway does with floating windows.
+
+On mango: nothing to patch, floating windows may leave the screen. `toggle` switches the tag to mango's scroller layout, as on Umbriel, each column as wide as it was on the canvas in proportion (of the screen less mango's default struts and gaps), the windows that overlapped stacked in one column. mango centres a window that floats again and forgets its size: going back to the canvas, the daemon gives each window its size and place again. The zoomed-out view hides the floating windows on mango's special tag (tag 0) and brings them back after, or when the daemon starts again if it died meanwhile; a floating window you put on the special tag yourself comes back with them. mango does not tell the refresh rate, so the pan runs at 60 frames a second. While it pans, the daemon turns mango's animations off, then back to the `animations` and `layer_animations` lines of `~/.config/mango/config.conf` (mango's defaults without them; a `config.toml` or a sourced file is not read).
 
 ## Setup with Home Manager
 
@@ -99,9 +101,17 @@ include ~/.config/sway/infinite-desktop
 
 There too, a key you already bound, such as sway's default Mod4+d, is replaced by ours.
 
+With mango, add `compositor = "mango";`: the module writes `~/.config/mango/infinite-desktop.conf` (the daemon at start and the keys). Start your mango config with:
+
+```
+source=~/.config/mango/infinite-desktop.conf
+```
+
+It has to come first: mango keeps the first binding of a key, so a key you already bound is replaced by ours (`mango -p` warns of the conflict). mango's own Home Manager module adds `extraConfig` after `settings`: put the line at the top of a config written as a string in `settings`.
+
 ## Setup by hand
 
-Start the daemon with your session, for example from Umbriel's autostart, Hyprland's `hyprland.start` event niri's `spawn-at-startup` or sway's `exec`. The optional argument is the pan speed:
+Start the daemon with your session, for example from Umbriel's autostart, Hyprland's `hyprland.start` event niri's `spawn-at-startup`, sway's `exec` or mango's `exec_once`. The optional argument is the pan speed:
 
 ```sh
 infinite-desktop daemon 1.6
@@ -118,7 +128,7 @@ Then bind the commands in your compositor:
 | Mod+G | `infinite-desktop spread` |
 | Mod+Alt+arrows (optional) | `infinite-desktop move-tiled <dir>` |
 
-For example `"Mod+Left" = "spawn infinite-desktop navigate left";` in Umbriel's keybinds, `hl.bind("SUPER + left", hl.dsp.exec_cmd("infinite-desktop navigate left"))` in `hyprland.lua`, `Mod+Left { spawn "infinite-desktop" "navigate" "left"; }` in niri's `binds`, or `bindsym Mod4+Left exec infinite-desktop navigate left` in sway's config.
+For example `"Mod+Left" = "spawn infinite-desktop navigate left";` in Umbriel's keybinds, `hl.bind("SUPER + left", hl.dsp.exec_cmd("infinite-desktop navigate left"))` in `hyprland.lua`, `Mod+Left { spawn "infinite-desktop" "navigate" "left"; }` in niri's `binds`, `bindsym Mod4+Left exec infinite-desktop navigate left` in sway's config, or `bind=SUPER,Left,spawn,infinite-desktop navigate left` in mango's.
 
 ## Configuration
 
