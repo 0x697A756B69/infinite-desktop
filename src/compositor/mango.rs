@@ -5,7 +5,8 @@
 //! `ext_foreign_toplevel` identifier, as the zoomed-out view does.
 //!
 //! mango tiles its own way: the canvas's columns become the columns of its
-//! scroller layout, as wide as they were in proportion.
+//! scroller layout, as wide as they were in proportion. A workspace is a
+//! tag of a monitor.
 
 use super::{Animation, Compositor};
 use crate::logic::{Action, Dir, Screen, Window};
@@ -21,7 +22,7 @@ use std::time::Duration;
 
 /// The tag the floating windows wait on while the zoomed-out view shows:
 /// mango's special tag, out of sight until the user calls it.
-const STASH: &str = "0";
+const STASH: u32 = 0;
 /// What mango leaves of a screen's width to its scroller columns, with its
 /// default struts (20 on each side) and gap between windows (5).
 const SCROLLER_MARGIN: i32 = 2 * 20 + 5;
@@ -36,20 +37,21 @@ pub struct Conn {
 /// A window as mango knows it, by the daemon's id.
 type Clients = HashMap<String, Client>;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Client {
     id: u32,
     x: i32,
     y: i32,
 }
 
-#[derive(Deserialize, Default, Clone)]
+#[derive(Deserialize, Default)]
 #[serde(default)]
 struct Raw {
     id: u32,
     foreign_toplevel_id: String,
     title: String,
     appid: String,
+    monitor: String,
     tags: Vec<u32>,
     is_focused: bool,
     is_fullscreen: bool,
@@ -63,11 +65,12 @@ struct Raw {
 }
 
 /// What a change to the windows that matters to the daemon changes.
-type Shape = (String, bool, bool, bool, Vec<u32>);
+type Shape = (String, bool, bool, bool, String, Vec<u32>);
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Monitor {
+    name: String,
     active: bool,
     x: i32,
     y: i32,
@@ -119,33 +122,91 @@ impl Conn {
     }
 
     fn clients(&self) -> io::Result<Vec<Raw>> {
+        parse_clients(&self.ask("get all-clients")?)
+    }
+
+    fn monitors(&self) -> io::Result<Vec<Monitor>> {
         Ok(serde_json::from_value(
-            self.ask("get all-clients")?["clients"].clone(),
+            self.ask("get all-monitors")?["monitors"].clone(),
         )?)
     }
 
     fn monitor(&self) -> io::Result<Monitor> {
-        let monitors: Vec<Monitor> =
-            serde_json::from_value(self.ask("get all-monitors")?["monitors"].clone())?;
-        monitors
+        self.monitors()?
             .into_iter()
             .find(|m| m.active)
             .ok_or_else(|| io::Error::other("no active monitor"))
     }
 
-    fn run(&mut self, commands: &[String]) -> io::Result<()> {
-        commands
-            .iter()
-            .try_for_each(|c| self.ask(&format!("dispatch {c}")).map(drop))
+    /// The windows the clients are, kept for the commands.
+    fn adopt(&mut self, raw: &[Raw]) -> io::Result<Vec<Window>> {
+        let (windows, clients) = windows_from(raw, &self.monitors()?);
+        self.clients = clients;
+        self.stale = false;
+        Ok(windows)
+    }
+
+    /// Sends them all, the first error kept.
+    fn run(&self, commands: &[String]) -> io::Result<()> {
+        first_error(
+            commands
+                .iter()
+                .map(|c| self.ask(&format!("dispatch {c}")).map(drop)),
+        )
+    }
+
+    fn send_one(&mut self, a: &Action) -> io::Result<()> {
+        // mango places a window that floats or tiles: read where
+        if self.stale && matches!(a, Action::MoveTo { .. }) {
+            self.windows()?;
+        }
+        let keeps = matches!(
+            a,
+            Action::MoveBy { .. }
+                | Action::MoveTo { .. }
+                | Action::ResizeBy { .. }
+                | Action::Focus { .. }
+        );
+        let commands = match a {
+            Action::ShowDesktop => {
+                let windows = self.windows()?;
+                let workspace = self.active_workspace()?;
+                show_desktop(&windows, &self.clients, &workspace)
+            }
+            Action::ColumnMoveToLast => return self.column_move_to_last(),
+            _ => command(a, &mut self.clients)?,
+        };
+        let done = self.run(&commands);
+        self.stale |= !keeps;
+        done
+    }
+
+    /// Swaps the focused window to the right until no column is past it.
+    fn column_move_to_last(&mut self) -> io::Result<()> {
+        for _ in 0..self.clients.len() {
+            let raw = self.clients()?;
+            let Some(focused) = raw.iter().find(|c| c.is_focused && !c.is_floating) else {
+                return Ok(());
+            };
+            let past = raw.iter().any(|c| {
+                !c.is_floating
+                    && c.monitor == focused.monitor
+                    && c.tags == focused.tags
+                    && c.x > focused.x + focused.width / 2
+            });
+            if !past {
+                return Ok(());
+            }
+            self.run(&[format!("exchange_client,right client,{}", focused.id)])?;
+        }
+        Ok(())
     }
 }
 
 impl Compositor for Conn {
     fn windows(&mut self) -> io::Result<Vec<Window>> {
-        let (windows, clients) = windows_from(&self.clients()?);
-        self.clients = clients;
-        self.stale = false;
-        Ok(windows)
+        let raw = self.clients()?;
+        self.adopt(&raw)
     }
 
     fn focused_window(&mut self) -> io::Result<Option<Window>> {
@@ -153,17 +214,16 @@ impl Compositor for Conn {
         let focused = raw
             .iter()
             .find(|c| c.is_focused)
-            .map(|c| &c.foreign_toplevel_id);
-        let (windows, clients) = windows_from(&raw);
-        self.clients = clients;
-        self.stale = false;
-        Ok(windows.into_iter().find(|w| Some(&w.id) == focused))
+            .map(|c| c.foreign_toplevel_id.clone());
+        let windows = self.adopt(&raw)?;
+        Ok(windows
+            .into_iter()
+            .find(|w| Some(&w.id) == focused.as_ref()))
     }
 
     /// The first tag the active monitor shows.
     fn active_workspace(&mut self) -> io::Result<String> {
-        let tags = self.monitor()?.active_tags;
-        Ok(tags.first().copied().unwrap_or(1).to_string())
+        Ok(shown(&self.monitor()?))
     }
 
     fn screen(&mut self) -> io::Result<Screen> {
@@ -201,40 +261,13 @@ impl Compositor for Conn {
         self.run(&[format!("setoption,{option},{value}")])
     }
 
-    /// One request per command; those that need to see the windows as the
-    /// ones before left them read them first.
+    /// One request per command, all sent, the first error kept; those that
+    /// need to see the windows as the ones before left them read them first.
     fn send(&mut self, actions: &[Action]) -> io::Result<()> {
         if self.clients.is_empty() {
             self.windows()?;
         }
-        for a in actions {
-            // mango places a window that floats or tiles: read where
-            if self.stale && matches!(a, Action::MoveTo { .. }) {
-                self.windows()?;
-            }
-            let keeps = matches!(
-                a,
-                Action::MoveBy { .. }
-                    | Action::MoveTo { .. }
-                    | Action::ResizeBy { .. }
-                    | Action::Focus { .. }
-            );
-            let commands = match a {
-                Action::ShowDesktop => {
-                    let windows = self.windows()?;
-                    let workspace = self.active_workspace()?;
-                    show_desktop(&windows, &self.clients, &workspace)
-                }
-                Action::ColumnMoveToLast => {
-                    self.column_move_to_last()?;
-                    continue;
-                }
-                _ => command(a, &mut self.clients)?,
-            };
-            self.run(&commands)?;
-            self.stale |= !keeps;
-        }
-        Ok(())
+        first_error(actions.iter().map(|a| self.send_one(a)))
     }
 
     /// mango centres a window that floats, its size its own: give back the
@@ -250,11 +283,15 @@ impl Compositor for Conn {
         self.run(&commands)
     }
 
-    /// Those on the stash: `ShowDesktop` alone would hide the others instead.
+    /// Those on each monitor's stash: `ShowDesktop` alone would hide the
+    /// others instead.
     fn show_hidden(&mut self) -> io::Result<()> {
         let windows = self.windows()?;
-        let workspace = self.active_workspace()?;
-        let commands = bring_back(&windows, &self.clients, &workspace);
+        let commands: Vec<String> = self
+            .monitors()?
+            .iter()
+            .flat_map(|m| bring_back(&windows, &self.clients, &shown(m)))
+            .collect();
         self.run(&commands)
     }
 
@@ -264,53 +301,41 @@ impl Compositor for Conn {
         if self.listed.is_none() {
             let raw = self.clients()?;
             self.listed = Some(raw.iter().map(shape).collect());
-            let (windows, clients) = windows_from(&raw);
-            self.clients = clients;
-            self.stale = false;
-            return Ok(windows);
+            return self.adopt(&raw);
         }
-        let events = self
-            .events
-            .as_mut()
-            .ok_or_else(|| io::Error::other("not watching"))?;
         loop {
+            let events = self
+                .events
+                .as_mut()
+                .ok_or_else(|| io::Error::other("not watching"))?;
             let mut line = String::new();
             if events.read_line(&mut line)? == 0 {
                 return Err(io::Error::other("mango closed the watch"));
             }
-            let raw: Vec<Raw> =
-                serde_json::from_value(serde_json::from_str::<Value>(&line)?["clients"].clone())?;
+            let raw = parse_clients(&serde_json::from_str(&line)?)?;
             let shape: Vec<Shape> = raw.iter().map(shape).collect();
             if self.listed.as_ref() == Some(&shape) {
                 continue;
             }
             self.listed = Some(shape);
-            let (windows, clients) = windows_from(&raw);
-            self.clients = clients;
-            self.stale = false;
-            return Ok(windows);
+            return self.adopt(&raw);
         }
     }
 }
 
-impl Conn {
-    /// Swaps the focused window to the right until no column is past it.
-    fn column_move_to_last(&mut self) -> io::Result<()> {
-        for _ in 0..self.clients.len() {
-            let raw = self.clients()?;
-            let Some(focused) = raw.iter().find(|c| c.is_focused && !c.is_floating) else {
-                return Ok(());
-            };
-            let past = raw.iter().any(|c| {
-                !c.is_floating && c.tags == focused.tags && c.x > focused.x + focused.width / 2
-            });
-            if !past {
-                return Ok(());
-            }
-            self.run(&[format!("exchange_client,right client,{}", focused.id)])?;
+fn parse_clients(reply: &Value) -> io::Result<Vec<Raw>> {
+    Ok(serde_json::from_value(reply["clients"].clone())?)
+}
+
+/// Goes through them all, keeps the first error.
+fn first_error(results: impl Iterator<Item = io::Result<()>>) -> io::Result<()> {
+    let mut first = Ok(());
+    for r in results {
+        if first.is_ok() {
+            first = r;
         }
-        Ok(())
     }
+    first
 }
 
 fn shape(c: &Raw) -> Shape {
@@ -319,17 +344,43 @@ fn shape(c: &Raw) -> Shape {
         c.is_floating,
         c.is_fullscreen,
         c.is_minimized,
+        c.monitor.clone(),
         c.tags.clone(),
     )
 }
 
+fn workspace(monitor: &str, tag: u32) -> String {
+    format!("{monitor}:{tag}")
+}
+
+/// The workspace a monitor shows: its first tag.
+fn shown(m: &Monitor) -> String {
+    workspace(&m.name, m.active_tags.first().copied().unwrap_or(1))
+}
+
+/// The monitor and the tag of a workspace.
+fn split(workspace: &str) -> (&str, &str) {
+    workspace.rsplit_once(':').unwrap_or(("", workspace))
+}
+
 /// The windows, and the clients they are. A window on several tags is on
-/// the first; the special tag is 0, the stash.
-fn windows_from(raw: &[Raw]) -> (Vec<Window>, Clients) {
+/// the one its monitor shows, else the first; the special tag is 0, the
+/// stash.
+fn windows_from(raw: &[Raw], monitors: &[Monitor]) -> (Vec<Window>, Clients) {
     let mut windows = Vec::new();
     let mut clients = HashMap::new();
     for c in raw.iter().filter(|c| !c.foreign_toplevel_id.is_empty()) {
-        let workspace = c.tags.first().copied().unwrap_or(1).to_string();
+        let shown = monitors
+            .iter()
+            .find(|m| m.name == c.monitor)
+            .map_or(&[][..], |m| &m.active_tags);
+        let tag = c
+            .tags
+            .iter()
+            .find(|t| shown.contains(t))
+            .or(c.tags.first())
+            .copied()
+            .unwrap_or(1);
         windows.push(Window {
             id: c.foreign_toplevel_id.clone(),
             x: c.x,
@@ -337,7 +388,7 @@ fn windows_from(raw: &[Raw]) -> (Vec<Window>, Clients) {
             w: c.width,
             h: c.height,
             floating: c.is_floating,
-            workspace,
+            workspace: workspace(&c.monitor, tag),
             app_id: c.appid.clone(),
             title: c.title.clone(),
             fullscreen: c.is_fullscreen,
@@ -365,6 +416,7 @@ fn configured(option: &str) -> Option<i32> {
 
 fn value_in(text: &str, option: &str) -> Option<i32> {
     text.lines()
+        .map(|l| l.split_once('#').map_or(l, |(l, _)| l))
         .filter_map(|l| l.split_once('='))
         .filter(|(k, _)| k.trim() == option)
         .filter_map(|(_, v)| v.trim().parse().ok())
@@ -437,28 +489,32 @@ fn move_by(clients: &mut Clients, window: &str, dx: i32, dy: i32) -> io::Result<
     Ok(vec![format!("movewin,{dx},{dy} client,{}", c.id)])
 }
 
-/// Hides the floating windows of `workspace` on the stash, or brings back
-/// those on it.
-fn show_desktop(windows: &[Window], clients: &Clients, workspace: &str) -> Vec<String> {
-    let back = bring_back(windows, clients, workspace);
+/// Hides the floating windows of `here` on its monitor's stash, or brings
+/// back those on it.
+fn show_desktop(windows: &[Window], clients: &Clients, here: &str) -> Vec<String> {
+    let back = bring_back(windows, clients, here);
     if !back.is_empty() {
         return back;
     }
+    let stash = STASH.to_string();
     moved(
         windows,
         clients,
-        |w| w.workspace == workspace && w.floating,
-        STASH,
+        |w| w.workspace == here && w.floating,
+        &stash,
     )
 }
 
-/// The floating windows on the stash: a tiled one there is the user's.
-fn bring_back(windows: &[Window], clients: &Clients, workspace: &str) -> Vec<String> {
+/// The floating windows on the stash of `here`'s monitor: a tiled one
+/// there is the user's.
+fn bring_back(windows: &[Window], clients: &Clients, here: &str) -> Vec<String> {
+    let (monitor, tag) = split(here);
+    let stash = workspace(monitor, STASH);
     moved(
         windows,
         clients,
-        |w| w.workspace == STASH && w.floating,
-        workspace,
+        |w| w.workspace == stash && w.floating,
+        tag,
     )
 }
 
@@ -466,13 +522,13 @@ fn moved(
     windows: &[Window],
     clients: &Clients,
     which: impl Fn(&Window) -> bool,
-    to: &str,
+    tag: &str,
 ) -> Vec<String> {
     windows
         .iter()
         .filter(|w| which(w))
         .filter_map(|w| clients.get(&w.id))
-        .map(|c| format!("tagsilent,{to} client,{}", c.id))
+        .map(|c| format!("tagsilent,{tag} client,{}", c.id))
         .collect()
 }
 
@@ -484,22 +540,45 @@ mod tests {
     fn raw() -> Vec<Raw> {
         serde_json::from_value(json!([
             {"id": 3, "foreign_toplevel_id": "a", "appid": "kitty", "title": "t",
-             "tags": [1], "is_focused": true, "x": 20, "y": 10, "width": 617, "height": 700},
-            {"id": 2, "foreign_toplevel_id": "b", "tags": [1], "is_floating": true,
-             "x": -577, "y": 10, "width": 744, "height": 759},
-            {"id": 4, "foreign_toplevel_id": "c", "tags": [0], "is_floating": true},
-            {"id": 5, "foreign_toplevel_id": "d", "tags": [2], "is_minimized": true}
+             "monitor": "DP-1", "tags": [1], "is_focused": true,
+             "x": 20, "y": 10, "width": 617, "height": 700},
+            {"id": 2, "foreign_toplevel_id": "b", "monitor": "DP-1", "tags": [1],
+             "is_floating": true, "x": -577, "y": 10, "width": 744, "height": 759},
+            {"id": 4, "foreign_toplevel_id": "c", "monitor": "DP-1", "tags": [0],
+             "is_floating": true},
+            {"id": 5, "foreign_toplevel_id": "d", "monitor": "DP-1", "tags": [2],
+             "is_minimized": true},
+            {"id": 6, "foreign_toplevel_id": "e", "monitor": "HDMI-1", "tags": [1, 3]},
+            {"id": 7, "foreign_toplevel_id": "f", "monitor": "HDMI-1", "tags": [0],
+             "is_floating": true}
         ]))
         .unwrap()
     }
 
+    fn monitors() -> Vec<Monitor> {
+        serde_json::from_value(json!([
+            {"name": "DP-1", "active": true, "active_tags": [1]},
+            {"name": "HDMI-1", "active_tags": [3]}
+        ]))
+        .unwrap()
+    }
+
+    fn workspace_of(windows: &[Window], id: &str) -> String {
+        windows
+            .iter()
+            .find(|w| w.id == id)
+            .unwrap()
+            .workspace
+            .clone()
+    }
+
     #[test]
     fn windows_come_from_the_clients() {
-        let (windows, clients) = windows_from(&raw());
+        let (windows, clients) = windows_from(&raw(), &monitors());
         let b = windows.iter().find(|w| w.id == "b").unwrap();
         assert_eq!((b.x, b.y, b.w, b.h, b.floating), (-577, 10, 744, 759, true));
-        assert_eq!(b.workspace, "1");
-        assert_eq!(windows.iter().find(|w| w.id == "c").unwrap().workspace, "0");
+        assert_eq!(b.workspace, "DP-1:1");
+        assert_eq!(workspace_of(&windows, "c"), "DP-1:0");
         assert!(windows.iter().find(|w| w.id == "d").unwrap().minimized);
         assert_eq!(
             clients["a"],
@@ -512,8 +591,16 @@ mod tests {
     }
 
     #[test]
+    fn a_window_on_several_tags_is_on_the_one_shown() {
+        let (windows, _) = windows_from(&raw(), &monitors());
+        assert_eq!(workspace_of(&windows, "e"), "HDMI-1:3");
+        let (windows, _) = windows_from(&raw(), &[]);
+        assert_eq!(workspace_of(&windows, "e"), "HDMI-1:1");
+    }
+
+    #[test]
     fn moves_are_offsets_kept_up_to_date() {
-        let (_, mut clients) = windows_from(&raw());
+        let (_, mut clients) = windows_from(&raw(), &monitors());
         let to = Action::MoveTo {
             window: "b".into(),
             x: -600,
@@ -538,20 +625,38 @@ mod tests {
     }
 
     #[test]
-    fn the_stash_is_the_special_tag() {
-        let (windows, clients) = windows_from(&raw());
-        // a floating window on the stash comes back first
+    fn the_stash_is_the_special_tag_of_the_monitor() {
+        let (windows, clients) = windows_from(&raw(), &monitors());
+        // a floating window on this monitor's stash comes back first
         assert_eq!(
-            show_desktop(&windows, &clients, "1"),
+            show_desktop(&windows, &clients, "DP-1:1"),
             ["tagsilent,1 client,4"]
         );
         let none: Vec<Window> = windows.into_iter().filter(|w| w.id != "c").collect();
-        assert_eq!(show_desktop(&none, &clients, "1"), ["tagsilent,0 client,2"]);
+        assert_eq!(
+            show_desktop(&none, &clients, "DP-1:1"),
+            ["tagsilent,0 client,2"]
+        );
+    }
+
+    #[test]
+    fn every_result_is_waited_for_the_first_error_kept() {
+        let mut seen = 0;
+        let results = (0..3).map(|i| {
+            seen += 1;
+            if i == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::other(i.to_string()))
+            }
+        });
+        assert_eq!(first_error(results).unwrap_err().to_string(), "1");
+        assert_eq!(seen, 3);
     }
 
     #[test]
     fn the_config_gives_the_animations() {
-        let text = "animations=0\n# x\nlayer_animations = 1\nanimations = 1\n";
+        let text = "animations=0\n# x\nlayer_animations = 1 # on\nanimations = 1\n";
         assert_eq!(value_in(text, "animations"), Some(1));
         assert_eq!(value_in(text, "layer_animations"), Some(1));
         assert_eq!(value_in(text, "animation_duration_move"), None);
