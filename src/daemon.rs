@@ -1,12 +1,12 @@
 use crate::commands::clock_rng;
-use crate::compositor::{self, runtime_path, Animation, Compositor};
+use crate::compositor::{self, runtime_path, Animation, Compositor, ZoomView};
 use crate::input::{self, Kind, Modifier, BTN_LEFT, EV_KEY, EV_REL, REL_WHEEL, REL_X, REL_Y};
 use crate::input::{
     KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
     KEY_RIGHTMETA, KEY_RIGHTSHIFT,
 };
 use crate::logic::{self, Action, Window};
-use crate::overlay::Overlay;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
@@ -308,7 +308,7 @@ fn gesture(
 /// focused one on top. The real windows hide under it, and come back when it
 /// goes, even when the gesture fails.
 struct Zoom {
-    overlay: Overlay,
+    overlay: Box<dyn ZoomView>,
     scale: f64,
     hidden: bool,            // the real windows: then they come back when it goes
     moved: (i32, i32),       // by the pan meanwhile
@@ -325,7 +325,7 @@ impl Zoom {
         windows.retain(|w| w.floating && !w.fullscreen && w.workspace == workspace);
         windows.sort_by_key(|w| Some(&w.id) == focused.as_ref());
         let screen = c.screen()?;
-        let mut overlay = Overlay::open(screen)?;
+        let mut overlay = c.zoom_view(screen)?;
         // a compositor that only captures windows on screen: bring the others
         // in for a moment, under a still of the screen
         let offscreen = !c.captures_offscreen();

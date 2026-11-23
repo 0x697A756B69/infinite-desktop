@@ -26,6 +26,11 @@
           version = "0.1.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          # the KWin script, for Plasma
+          postInstall = ''
+            mkdir -p $out/share/kwin/scripts
+            cp -r kwin $out/share/kwin/scripts/infinite-desktop
+          '';
           meta = {
             description = "Infinite 2D canvas of floating windows for Umbriel";
             mainProgram = "infinite-desktop";

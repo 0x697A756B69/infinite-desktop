@@ -1,0 +1,12 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Id": "infinite-desktop",
+        "Name": "Infinite desktop",
+        "Description": "Lets the infinite-desktop daemon move the windows and draw the zoomed-out view",
+        "License": "MIT",
+        "EnabledByDefault": true
+    },
+    "X-Plasma-API": "declarativescript",
+    "X-Plasma-MainScript": "ui/main.qml"
+}

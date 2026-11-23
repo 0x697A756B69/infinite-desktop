@@ -6,11 +6,13 @@ description = "Infinite 2D canvas of floating windows for the Umbriel compositor
 license = "MIT"
 
 [dependencies]
+async-channel = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
 
 [profile.release]
 opt-level = 3

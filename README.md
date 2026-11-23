@@ -1,6 +1,6 @@
 # infinite-desktop
 
-An infinite 2D canvas of floating windows for the Umbriel, Hyprland (0.57 or later), niri (from git, patched), sway (1.11 or later), mango (0.18 or later) and labwc (0.20, patched) Wayland compositors. Instead of switching workspaces, you pan around one big desktop. The compositor is found by itself: Hyprland when `HYPRLAND_INSTANCE_SIGNATURE` is set, then niri when `NIRI_SOCKET` is set, then sway when `SWAYSOCK` is set, then mango when `MANGO_INSTANCE_SIGNATURE` is set, then labwc when `LABWC_SOCK` is set, Umbriel otherwise.
+An infinite 2D canvas of floating windows for the Umbriel, Hyprland (0.57 or later), niri (from git, patched), sway (1.11 or later), mango (0.18 or later), labwc (0.20, patched) and KWin (Plasma 6.8) Wayland compositors. Instead of switching workspaces, you pan around one big desktop. The compositor is found by itself: Hyprland when `HYPRLAND_INSTANCE_SIGNATURE` is set, then niri when `NIRI_SOCKET` is set, then sway when `SWAYSOCK` is set, then mango when `MANGO_INSTANCE_SIGNATURE` is set, then labwc when `LABWC_SOCK` is set, then KWin when `XDG_CURRENT_DESKTOP` has KDE, Umbriel otherwise.
 
 It is a Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodscommits/hyprland-infinitie-desktop-v2), originally written in Python for Hyprland.
 
@@ -113,6 +113,8 @@ It has to come first: mango keeps the first binding of a key, so a key you alrea
 
 With labwc, add `compositor = "labwc";` and enable Home Manager's labwc module (`wayland.windowManager.labwc.enable = true;`): labwc has no include, so the module adds the daemon to its `autostart` and the keys at the end of `rc.keyboard.keybind`, where they replace a key you already bound (such as labwc's default W-Left). Home Manager then writes `~/.config/labwc/rc.xml` itself.
 
+With Plasma, add `compositor = "plasma";`: the module installs and enables the KWin script, starts `infinite-desktop kwin-bridge` and the daemon with the session, and binds the keys in `~/.config/kglobalshortcutsrc`, unbinding KWin's own keys on the same combinations (Meta+arrows, Meta+D, Meta+G…). Log out and back in after the first switch. `compositor` also takes a list, such as `["umbriel" "plasma"]`, for several sessions.
+
 ## Setup by hand
 
 Start the daemon with your session, for example from Umbriel's autostart, Hyprland's `hyprland.start` event niri's `spawn-at-startup`, sway's `exec`, mango's `exec_once` or labwc's `autostart`. The optional argument is the pan speed:
@@ -133,6 +135,8 @@ Then bind the commands in your compositor:
 | Mod+Alt+arrows (optional) | `infinite-desktop move-tiled <dir>` |
 
 For example `"Mod+Left" = "spawn infinite-desktop navigate left";` in Umbriel's keybinds, `hl.bind("SUPER + left", hl.dsp.exec_cmd("infinite-desktop navigate left"))` in `hyprland.lua`, `Mod+Left { spawn "infinite-desktop" "navigate" "left"; }` in niri's `binds`, `bindsym Mod4+Left exec infinite-desktop navigate left` in sway's config, `bind=SUPER,Left,spawn,infinite-desktop navigate left` in mango's, or `<keybind key="W-Left"><action name="Execute" command="infinite-desktop navigate left"/></keybind>` in labwc's `rc.xml`.
+
+With KWin, which lets no client move windows or capture them, the daemon goes through a KWin script, `kwin/` in this repository (installed by the package in `share/kwin/scripts/infinite-desktop`), and a bridge between it and the daemon: install the script in `~/.local/share/kwin/scripts/infinite-desktop`, enable it in System Settings → Window Management → KWin Scripts, start `infinite-desktop kwin-bridge` with the session (the daemon tries again until it answers), and bind the commands in System Settings → Keyboard → Shortcuts. The script draws the zoomed-out view itself, and does not tell the refresh rate: the pan runs at 60 Hz. A canvas window that goes to the tiling takes the tile of KWin's layout (Meta+T) on the active screen with the fewest windows; KWin's tiles have no columns, nor a show-desktop the zoom would need: the zoomed-out view covers the windows instead.
 
 ## Configuration
 
