@@ -1,0 +1,646 @@
+diff --git a/include/foreign-toplevel/foreign.h b/include/foreign-toplevel/foreign.h
+index bc22677..46a8068 100644
+--- a/include/foreign-toplevel/foreign.h
++++ b/include/foreign-toplevel/foreign.h
+@@ -9,5 +9,6 @@ struct foreign_toplevel *foreign_toplevel_create(struct view *view);
+ void foreign_toplevel_set_parent(struct foreign_toplevel *toplevel,
+ 	struct foreign_toplevel *parent);
+ void foreign_toplevel_destroy(struct foreign_toplevel *toplevel);
++const char *foreign_toplevel_get_identifier(struct foreign_toplevel *toplevel);
+ 
+ #endif /* LABWC_FOREIGN_TOPLEVEL_H */
+diff --git a/include/ipc.h b/include/ipc.h
+new file mode 100644
+index 0000000..a06fa84
+--- /dev/null
++++ b/include/ipc.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef LABWC_IPC_H
++#define LABWC_IPC_H
++
++/* infinite-desktop: a control socket, at $LABWC_SOCK */
++void ipc_init(const char *wayland_display);
++void ipc_finish(void);
++/* The views changed: the watchers hear of it once the loop is idle */
++void ipc_changed(void);
++
++#endif /* LABWC_IPC_H */
+diff --git a/src/foreign-toplevel/foreign.c b/src/foreign-toplevel/foreign.c
+index 4290ffd..ef1e285 100644
+--- a/src/foreign-toplevel/foreign.c
++++ b/src/foreign-toplevel/foreign.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include "foreign-toplevel/foreign.h"
+ #include <assert.h>
++#include <wlr/types/wlr_ext_foreign_toplevel_list_v1.h>
+ #include "common/mem.h"
+ #include "foreign-toplevel/ext-foreign.h"
+ #include "foreign-toplevel/wlr-foreign.h"
+@@ -42,3 +43,13 @@ foreign_toplevel_destroy(struct foreign_toplevel *toplevel)
+ 	ext_foreign_toplevel_finish(&toplevel->ext_toplevel);
+ 	free(toplevel);
+ }
++
++/* infinite-desktop: its ext-foreign-toplevel identifier, or NULL */
++const char *
++foreign_toplevel_get_identifier(struct foreign_toplevel *toplevel)
++{
++	if (!toplevel || !toplevel->ext_toplevel.handle) {
++		return NULL;
++	}
++	return toplevel->ext_toplevel.handle->identifier;
++}
+diff --git a/src/ipc.c b/src/ipc.c
+new file mode 100644
+index 0000000..d720eae
+--- /dev/null
++++ b/src/ipc.c
+@@ -0,0 +1,445 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * infinite-desktop: a control socket, one request per line, one JSON line
++ * back.
++ *
++ *   windows                      every mapped view, its frame and state
++ *                                (edge: the lab_edge it is snapped to)
++ *   state                        the current workspace and the outputs
++ *   run <id> <Action> [k=v ...]  an action on view <id> (-: the focused one)
++ *   watch                        then the views at each change, coalesced
++ *
++ * Its path is in $LABWC_SOCK.
++ */
++#define _GNU_SOURCE /* accept4 */
++#include "ipc.h"
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_output_layout.h>
++#include <wlr/util/log.h>
++#include "action.h"
++#include "common/border.h"
++#include "common/buf.h"
++#include "common/mem.h"
++#include "foreign-toplevel/foreign.h"
++#include "labwc.h"
++#include "output.h"
++#include "ssd.h"
++#include "view.h"
++#include "workspaces.h"
++
++#define MAX_PENDING (4 * 1024 * 1024)
++
++struct ipc_client {
++	struct wl_list link;
++	int fd;
++	struct wl_event_source *source;
++	struct buf in;
++	struct buf out;
++	bool watching;
++	bool dead; /* destroyed once its event is handled */
++};
++
++static struct {
++	int fd;
++	char *path;
++	struct wl_event_source *source;
++	struct wl_event_source *idle;
++	struct wl_list clients;
++} ipc = { .fd = -1 };
++
++static void
++add_json_str(struct buf *b, const char *s)
++{
++	buf_add_char(b, '"');
++	for (; s && *s; s++) {
++		unsigned char c = *s;
++		if (c == '"' || c == '\\') {
++			buf_add_char(b, '\\');
++			buf_add_char(b, c);
++		} else if (c < 0x20) {
++			buf_add_fmt(b, "\\u%04x", c);
++		} else {
++			buf_add_char(b, c);
++		}
++	}
++	buf_add_char(b, '"');
++}
++
++static void
++add_box(struct buf *b, struct wlr_box box)
++{
++	buf_add_fmt(b, "\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d",
++		box.x, box.y, box.width, box.height);
++}
++
++/* The frame, decorations included: where MoveTo puts it */
++static void
++add_windows(struct buf *b)
++{
++	buf_add_char(b, '[');
++	bool first = true;
++	struct view *view;
++	wl_list_for_each(view, &server.views, link) {
++		if (!view->mapped) {
++			continue;
++		}
++		struct border m = ssd_thickness(view);
++		struct wlr_box frame = {
++			.x = view->current.x - m.left,
++			.y = view->current.y - m.top,
++			.width = view->current.width + m.left + m.right,
++			.height = view->current.height + m.top + m.bottom,
++		};
++		struct view *parent = view->impl->get_parent(view);
++		buf_add_fmt(b, "%s{\"id\":%lu,", first ? "" : ",",
++			(unsigned long)view->creation_id);
++		add_box(b, frame);
++		buf_add(b, ",\"identifier\":");
++		add_json_str(b, foreign_toplevel_get_identifier(view->foreign_toplevel));
++		buf_add(b, ",\"app_id\":");
++		add_json_str(b, view->app_id);
++		buf_add(b, ",\"title\":");
++		add_json_str(b, view->title);
++		buf_add(b, ",\"workspace\":");
++		add_json_str(b, view->workspace ? view->workspace->name : "");
++		buf_add_fmt(b, ",\"parent\":%lu,\"floating\":%s,\"tiled\":%s,"
++			"\"maximized\":%s,\"fullscreen\":%s,\"minimized\":%s,"
++			"\"focused\":%s,\"omnipresent\":%s,\"edge\":%d}",
++			parent ? (unsigned long)parent->creation_id : 0UL,
++			view_is_floating(view) ? "true" : "false",
++			view_is_tiled(view) ? "true" : "false",
++			view->maximized ? "true" : "false",
++			view->fullscreen ? "true" : "false",
++			view->minimized ? "true" : "false",
++			view == server.active_view ? "true" : "false",
++			view->visible_on_all_workspaces ? "true" : "false",
++			(int)view->tiled);
++		first = false;
++	}
++	buf_add(b, "]\n");
++}
++
++/* The focused output: the focused view's, else the cursor's */
++static struct output *
++focused_output(void)
++{
++	if (server.active_view && output_is_usable(server.active_view->output)) {
++		return server.active_view->output;
++	}
++	return output_nearest_to_cursor();
++}
++
++static void
++add_state(struct buf *b)
++{
++	buf_add(b, "{\"workspace\":");
++	add_json_str(b, server.workspaces.current->name);
++	buf_add(b, ",\"outputs\":[");
++	struct output *focused = focused_output();
++	bool first = true;
++	struct output *output;
++	wl_list_for_each(output, &server.outputs, link) {
++		if (!output_is_usable(output)) {
++			continue;
++		}
++		struct wlr_box box;
++		wlr_output_layout_get_box(server.output_layout,
++			output->wlr_output, &box);
++		buf_add(b, first ? "{\"name\":" : ",{\"name\":");
++		add_json_str(b, output->wlr_output->name);
++		buf_add_char(b, ',');
++		add_box(b, box);
++		buf_add(b, ",\"usable\":{");
++		add_box(b, output_usable_area_in_layout_coords(output));
++		buf_add_fmt(b, "},\"refresh\":%d,\"focused\":%s}",
++			output->wlr_output->refresh,
++			output == focused ? "true" : "false");
++		first = false;
++	}
++	buf_add(b, "]}\n");
++}
++
++static struct view *
++view_by_id(uint64_t id)
++{
++	struct view *view;
++	wl_list_for_each(view, &server.views, link) {
++		if (view->mapped && view->creation_id == id) {
++			return view;
++		}
++	}
++	return NULL;
++}
++
++/* run <id> <Action> [key=value ...]: the arguments as in rc.xml */
++static void
++run(struct buf *reply, char *args)
++{
++	char *save = NULL;
++	char *id_str = strtok_r(args, " ", &save);
++	char *name = strtok_r(NULL, " ", &save);
++	if (!id_str || !name) {
++		buf_add(reply, "{\"error\":\"usage: run <id> <Action> [key=value ...]\"}\n");
++		return;
++	}
++	struct view *view = NULL;
++	if (strcmp(id_str, "-")) {
++		view = view_by_id(strtoull(id_str, NULL, 10));
++		if (!view) {
++			buf_add(reply, "{\"error\":\"no such window\"}\n");
++			return;
++		}
++	}
++	struct action *action = action_create(name);
++	if (!action || action->type == 0) { /* INVALID */
++		if (action) {
++			action_free(action);
++		}
++		buf_add(reply, "{\"error\":\"no such action\"}\n");
++		return;
++	}
++	for (char *arg; (arg = strtok_r(NULL, " ", &save));) {
++		char *eq = strchr(arg, '=');
++		if (!eq) {
++			continue;
++		}
++		*eq = '\0';
++		action_arg_from_xml_node(action, arg, eq + 1);
++	}
++	if (!action_is_valid(action)) {
++		action_free(action);
++		buf_add(reply, "{\"error\":\"invalid arguments\"}\n");
++		return;
++	}
++	struct wl_list actions;
++	wl_list_init(&actions);
++	wl_list_insert(&actions, &action->link);
++	actions_run(view, &actions, NULL);
++	action_list_free(&actions);
++	buf_add(reply, "{\"ok\":true}\n");
++}
++
++static void
++flush(struct ipc_client *client)
++{
++	while (client->out.len > 0) {
++		ssize_t n = write(client->fd, client->out.data, client->out.len);
++		if (n < 0) {
++			if (errno == EAGAIN || errno == EWOULDBLOCK) {
++				break;
++			}
++			client->dead = true;
++			return;
++		}
++		memmove(client->out.data, client->out.data + n,
++			client->out.len - n + 1);
++		client->out.len -= n;
++	}
++	wl_event_source_fd_update(client->source, WL_EVENT_READABLE
++		| (client->out.len ? WL_EVENT_WRITABLE : 0));
++}
++
++/* Drops a client that stopped reading rather than buffering forever */
++static void
++send_reply(struct ipc_client *client, struct buf *reply)
++{
++	if (client->dead) {
++		return;
++	}
++	if (client->out.len + reply->len > MAX_PENDING) {
++		client->dead = true;
++		return;
++	}
++	buf_add(&client->out, reply->data);
++	flush(client);
++}
++
++static void
++handle_line(struct ipc_client *client, char *line)
++{
++	struct buf reply = BUF_INIT;
++	if (!strcmp(line, "windows")) {
++		add_windows(&reply);
++	} else if (!strcmp(line, "state")) {
++		add_state(&reply);
++	} else if (!strncmp(line, "run ", 4)) {
++		run(&reply, line + 4);
++	} else if (!strcmp(line, "watch")) {
++		client->watching = true;
++		add_windows(&reply);
++	} else {
++		buf_add(&reply, "{\"error\":\"unknown request\"}\n");
++	}
++	send_reply(client, &reply);
++	buf_reset(&reply);
++}
++
++static void
++client_destroy(struct ipc_client *client)
++{
++	wl_event_source_remove(client->source);
++	close(client->fd);
++	wl_list_remove(&client->link);
++	buf_reset(&client->in);
++	buf_reset(&client->out);
++	free(client);
++}
++
++static void
++read_requests(struct ipc_client *client)
++{
++	char chunk[4096];
++	ssize_t n = read(client->fd, chunk, sizeof(chunk) - 1);
++	if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++		return;
++	}
++	if (n <= 0) {
++		client->dead = true;
++		return;
++	}
++	chunk[n] = '\0';
++	buf_add(&client->in, chunk);
++	char *nl;
++	while (!client->dead && (nl = strchr(client->in.data, '\n'))) {
++		*nl = '\0';
++		char *line = xstrdup(client->in.data);
++		int rest = client->in.len - (nl + 1 - client->in.data);
++		memmove(client->in.data, nl + 1, rest + 1);
++		client->in.len = rest;
++		handle_line(client, line);
++		free(line);
++	}
++	if (client->in.len > MAX_PENDING) {
++		client->dead = true;
++	}
++}
++
++static int
++handle_client(int fd, uint32_t mask, void *data)
++{
++	struct ipc_client *client = data;
++	if (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) {
++		client->dead = true;
++	}
++	if (!client->dead && (mask & WL_EVENT_WRITABLE)) {
++		flush(client);
++	}
++	if (!client->dead && (mask & WL_EVENT_READABLE)) {
++		read_requests(client);
++	}
++	if (client->dead) {
++		client_destroy(client);
++	}
++	return 0;
++}
++
++static int
++handle_connection(int fd, uint32_t mask, void *data)
++{
++	int cfd = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
++	if (cfd < 0) {
++		wlr_log_errno(WLR_ERROR, "ipc: accept");
++		return 0;
++	}
++	struct ipc_client *client = znew(*client);
++	client->fd = cfd;
++	client->in = BUF_INIT;
++	client->out = BUF_INIT;
++	client->source = wl_event_loop_add_fd(server.wl_event_loop, cfd,
++		WL_EVENT_READABLE, handle_client, client);
++	wl_list_insert(&ipc.clients, &client->link);
++	return 0;
++}
++
++static void
++send_changes(void *data)
++{
++	ipc.idle = NULL;
++	struct buf windows = BUF_INIT;
++	add_windows(&windows);
++	struct ipc_client *client, *tmp;
++	wl_list_for_each_safe(client, tmp, &ipc.clients, link) {
++		if (client->watching) {
++			send_reply(client, &windows);
++			if (client->dead) {
++				client_destroy(client);
++			}
++		}
++	}
++	buf_reset(&windows);
++}
++
++void
++ipc_changed(void)
++{
++	if (ipc.fd < 0 || ipc.idle) {
++		return;
++	}
++	ipc.idle = wl_event_loop_add_idle(server.wl_event_loop,
++		send_changes, NULL);
++}
++
++void
++ipc_init(const char *wayland_display)
++{
++	wl_list_init(&ipc.clients);
++	const char *dir = getenv("XDG_RUNTIME_DIR");
++	if (!dir) {
++		wlr_log(WLR_ERROR, "ipc: XDG_RUNTIME_DIR is not set");
++		return;
++	}
++	struct sockaddr_un addr = { .sun_family = AF_UNIX };
++	int len = snprintf(addr.sun_path, sizeof(addr.sun_path),
++		"%s/labwc-ipc.%s.sock", dir, wayland_display);
++	if (len < 0 || (size_t)len >= sizeof(addr.sun_path)) {
++		wlr_log(WLR_ERROR, "ipc: socket path too long");
++		return;
++	}
++	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++	if (fd < 0) {
++		wlr_log_errno(WLR_ERROR, "ipc: socket");
++		return;
++	}
++	unlink(addr.sun_path);
++	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0
++			|| listen(fd, 8) < 0) {
++		wlr_log_errno(WLR_ERROR, "ipc: %s", addr.sun_path);
++		close(fd);
++		return;
++	}
++	ipc.fd = fd;
++	ipc.path = xstrdup(addr.sun_path);
++	ipc.source = wl_event_loop_add_fd(server.wl_event_loop, fd,
++		WL_EVENT_READABLE, handle_connection, NULL);
++	setenv("LABWC_SOCK", ipc.path, true);
++}
++
++void
++ipc_finish(void)
++{
++	if (ipc.fd < 0) {
++		return;
++	}
++	struct ipc_client *client, *tmp;
++	wl_list_for_each_safe(client, tmp, &ipc.clients, link) {
++		client_destroy(client);
++	}
++	if (ipc.idle) {
++		wl_event_source_remove(ipc.idle);
++		ipc.idle = NULL;
++	}
++	wl_event_source_remove(ipc.source);
++	close(ipc.fd);
++	ipc.fd = -1;
++	unlink(ipc.path);
++	free(ipc.path);
++	ipc.path = NULL;
++}
+diff --git a/src/meson.build b/src/meson.build
+index 05163cf..2352eeb 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -6,6 +6,7 @@ labwc_sources = files(
+   'dnd.c',
+   'edges.c',
+   'idle.c',
++  'ipc.c',
+   'interactive.c',
+   'layers.c',
+   'magnifier.c',
+diff --git a/src/seat.c b/src/seat.c
+index fe85dc2..8151ecf 100644
+--- a/src/seat.c
++++ b/src/seat.c
+@@ -27,6 +27,7 @@
+ #include "input/keyboard.h"
+ #include "input/key-state.h"
+ #include "labwc.h"
++#include "ipc.h"
+ #include "output.h"
+ #include "session-lock.h"
+ #include "view.h"
+@@ -641,6 +642,7 @@ handle_focus_change(struct wl_listener *listener, void *data)
+ 			tablet_pad_enter_surface(seat, surface);
+ 		}
+ 		server.active_view = view;
++		ipc_changed();
+ 	}
+ }
+ 
+diff --git a/src/server.c b/src/server.c
+index e1a91ec..2989cbf 100644
+--- a/src/server.c
++++ b/src/server.c
+@@ -64,6 +64,7 @@
+ #include "input/keyboard.h"
+ #include "labwc.h"
+ #include "layers.h"
++#include "ipc.h"
+ #include "magnifier.h"
+ #include "menu/menu.h"
+ #include "output.h"
+@@ -871,11 +872,13 @@ server_start(void)
+ 	} else {
+ 		wlr_log(WLR_DEBUG, "WAYLAND_DISPLAY=%s", socket);
+ 	}
++	ipc_init(socket);
+ }
+ 
+ void
+ server_finish(void)
+ {
++	ipc_finish();
+ #if HAVE_XWAYLAND
+ 	xwayland_server_finish();
+ #endif
+diff --git a/src/view-impl-common.c b/src/view-impl-common.c
+index 092ca55..50a1cce 100644
+--- a/src/view-impl-common.c
++++ b/src/view-impl-common.c
+@@ -3,12 +3,14 @@
+ #include "view-impl-common.h"
+ #include "foreign-toplevel/foreign.h"
+ #include "labwc.h"
++#include "ipc.h"
+ #include "view.h"
+ #include "window-rules.h"
+ 
+ void
+ view_impl_map(struct view *view)
+ {
++	ipc_changed();
+ 	view_update_visibility(view);
+ 
+ 	/* Leave minimized, if minimized before map */
+@@ -44,6 +46,7 @@ view_impl_map(struct view *view)
+ void
+ view_impl_unmap(struct view *view)
+ {
++	ipc_changed();
+ 	view_update_visibility(view);
+ 
+ 	/*
+diff --git a/src/view.c b/src/view.c
+index 21005f2..d20bd8d 100644
+--- a/src/view.c
++++ b/src/view.c
+@@ -20,6 +20,7 @@
+ #include "foreign-toplevel/foreign.h"
+ #include "input/keyboard.h"
+ #include "labwc.h"
++#include "ipc.h"
+ #include "menu/menu.h"
+ #include "output.h"
+ #include "placement.h"
+@@ -551,6 +552,7 @@ void
+ view_moved(struct view *view)
+ {
+ 	assert(view);
++	ipc_changed();
+ 	wlr_scene_node_set_position(&view->scene_tree->node,
+ 		view->current.x, view->current.y);
+ 	/*
+@@ -785,6 +787,7 @@ void
+ view_minimize(struct view *view, bool minimized)
+ {
+ 	assert(view);
++	ipc_changed();
+ 	bool need_refocus = false;
+ 
+ 	if (server.input_mode == LAB_INPUT_STATE_CYCLE) {
+@@ -1588,6 +1591,7 @@ view_move_to_workspace(struct view *view, struct workspace *workspace)
+ {
+ 	assert(view);
+ 	assert(workspace);
++	ipc_changed();
+ 	if (view->workspace != workspace) {
+ 		view->workspace = workspace;
+ 		wlr_scene_node_reparent(&view->scene_tree->node,
+diff --git a/src/workspaces.c b/src/workspaces.c
+index f58709f..38e4a65 100644
+--- a/src/workspaces.c
++++ b/src/workspaces.c
+@@ -20,6 +20,7 @@
+ #include "config/rcxml.h"
+ #include "input/keyboard.h"
+ #include "labwc.h"
++#include "ipc.h"
+ #include "output.h"
+ #include "show-desktop.h"
+ #include "theme.h"
+@@ -435,6 +436,7 @@ void
+ workspaces_switch_to(struct workspace *target, bool update_focus)
+ {
+ 	assert(target);
++	ipc_changed();
+ 	if (target == server.workspaces.current) {
+ 		return;
+ 	}

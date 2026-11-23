@@ -39,6 +39,11 @@
           patches = (o.patches or []) ++ [./nix/niri-floating-offscreen.patch];
         });
 
+        # labwc with a control socket at $LABWC_SOCK, for the daemon.
+        packages.labwc = pkgs.labwc.overrideAttrs (o: {
+          patches = (o.patches or []) ++ [./nix/labwc-ipc.patch];
+        });
+
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [cargo rustc clippy rustfmt rust-analyzer python3];
         };

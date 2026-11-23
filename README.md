@@ -1,6 +1,6 @@
 # infinite-desktop
 
-An infinite 2D canvas of floating windows for the Umbriel, Hyprland (0.57 or later), niri (from git, patched), sway (1.11 or later) and mango (0.18 or later) Wayland compositors. Instead of switching workspaces, you pan around one big desktop. The compositor is found by itself: Hyprland when `HYPRLAND_INSTANCE_SIGNATURE` is set, then niri when `NIRI_SOCKET` is set, then sway when `SWAYSOCK` is set, then mango when `MANGO_INSTANCE_SIGNATURE` is set, Umbriel otherwise.
+An infinite 2D canvas of floating windows for the Umbriel, Hyprland (0.57 or later), niri (from git, patched), sway (1.11 or later), mango (0.18 or later) and labwc (0.20, patched) Wayland compositors. Instead of switching workspaces, you pan around one big desktop. The compositor is found by itself: Hyprland when `HYPRLAND_INSTANCE_SIGNATURE` is set, then niri when `NIRI_SOCKET` is set, then sway when `SWAYSOCK` is set, then mango when `MANGO_INSTANCE_SIGNATURE` is set, then labwc when `LABWC_SOCK` is set, Umbriel otherwise.
 
 It is a Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodscommits/hyprland-infinitie-desktop-v2), originally written in Python for Hyprland.
 
@@ -47,6 +47,8 @@ On niri: you need niri from git with a patch, both provided by this flake as `pa
 On sway: nothing to patch, floating windows may leave the screen. sway tiles its own way, so `toggle` turns the canvas into sway columns side by side, all on the screen, each as wide as it was on the canvas in proportion, the windows that overlapped stacked in one column; it keeps your workspace layout. sway forgets the size of a window once it tiles: going back to the canvas, the daemon gives each window its size again. As on niri, the zoomed-out view hides the floating windows on a workspace named `infinite-desktop`. With several screens, a window panned past the edge of one onto another goes to that screen's workspace, as sway does with floating windows.
 
 On mango: nothing to patch, floating windows may leave the screen. `toggle` switches the tag to mango's scroller layout, as on Umbriel, each column as wide as it was on the canvas in proportion (of the screen less mango's default struts and gaps), the windows that overlapped stacked in one column. mango centres a window that floats again and forgets its size: going back to the canvas, the daemon gives each window its size and place again. The zoomed-out view hides the floating windows on mango's special tag (tag 0) and brings them back after, or when the daemon starts again if it died meanwhile; a floating window you put on the special tag yourself comes back with them. mango does not tell the refresh rate, so the pan runs at 60 frames a second. While it pans, the daemon turns mango's animations off, then back to the `animations` and `layer_animations` lines of `~/.config/mango/config.conf` (mango's defaults without them; a `config.toml` or a sourced file is not read).
+
+On labwc: labwc has no way to be driven from outside, so this flake provides it with a patch as `packages.labwc`: a control socket whose path is in `$LABWC_SOCK` (one request per line, a JSON line back: `windows`, `state`, `run <id> <Action> [key=value ...]` with any labwc action and its rc.xml arguments, `watch`). On NixOS: `programs.labwc.package = infinite-desktop.packages.${system}.labwc;`. labwc stacks windows and tiles them only by snapping them to the edges of a screen, so `toggle` snaps the canvas's windows to the focused screen from left to right: one alone in the middle, otherwise the left ones in the left half and the others in the right one, two or more in a half sharing it from top to bottom in its upper and lower quarters (more than four windows stack in the quarters); going back, labwc gives each window the place and size it had. `move-tiled` swaps two snapped windows, or snaps the window to that edge when no window is there. The zoomed-out view minimizes the floating windows and brings them back after, or when the daemon starts again if it died meanwhile. labwc does not animate.
 
 ## Setup with Home Manager
 
@@ -109,9 +111,11 @@ source=~/.config/mango/infinite-desktop.conf
 
 It has to come first: mango keeps the first binding of a key, so a key you already bound is replaced by ours (`mango -p` warns of the conflict). mango's own Home Manager module adds `extraConfig` after `settings`: put the line at the top of a config written as a string in `settings`.
 
+With labwc, add `compositor = "labwc";` and enable Home Manager's labwc module (`wayland.windowManager.labwc.enable = true;`): labwc has no include, so the module adds the daemon to its `autostart` and the keys at the end of `rc.keyboard.keybind`, where they replace a key you already bound (such as labwc's default W-Left). Home Manager then writes `~/.config/labwc/rc.xml` itself.
+
 ## Setup by hand
 
-Start the daemon with your session, for example from Umbriel's autostart, Hyprland's `hyprland.start` event niri's `spawn-at-startup`, sway's `exec` or mango's `exec_once`. The optional argument is the pan speed:
+Start the daemon with your session, for example from Umbriel's autostart, Hyprland's `hyprland.start` event niri's `spawn-at-startup`, sway's `exec`, mango's `exec_once` or labwc's `autostart`. The optional argument is the pan speed:
 
 ```sh
 infinite-desktop daemon 1.6
@@ -128,7 +132,7 @@ Then bind the commands in your compositor:
 | Mod+G | `infinite-desktop spread` |
 | Mod+Alt+arrows (optional) | `infinite-desktop move-tiled <dir>` |
 
-For example `"Mod+Left" = "spawn infinite-desktop navigate left";` in Umbriel's keybinds, `hl.bind("SUPER + left", hl.dsp.exec_cmd("infinite-desktop navigate left"))` in `hyprland.lua`, `Mod+Left { spawn "infinite-desktop" "navigate" "left"; }` in niri's `binds`, `bindsym Mod4+Left exec infinite-desktop navigate left` in sway's config, or `bind=SUPER,Left,spawn,infinite-desktop navigate left` in mango's.
+For example `"Mod+Left" = "spawn infinite-desktop navigate left";` in Umbriel's keybinds, `hl.bind("SUPER + left", hl.dsp.exec_cmd("infinite-desktop navigate left"))` in `hyprland.lua`, `Mod+Left { spawn "infinite-desktop" "navigate" "left"; }` in niri's `binds`, `bindsym Mod4+Left exec infinite-desktop navigate left` in sway's config, `bind=SUPER,Left,spawn,infinite-desktop navigate left` in mango's, or `<keybind key="W-Left"><action name="Execute" command="infinite-desktop navigate left"/></keybind>` in labwc's `rc.xml`.
 
 ## Configuration
 
