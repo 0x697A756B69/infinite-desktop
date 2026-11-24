@@ -1,7 +1,6 @@
 //! What the daemon and the commands ask of a compositor, and the one in use.
 
 pub mod hyprland;
-pub mod kwin;
 pub mod labwc;
 pub mod mango;
 pub mod niri;
@@ -9,7 +8,6 @@ pub mod sway;
 pub mod umbriel;
 
 use crate::logic::{Action, Screen, Window};
-use crate::overlay::Overlay;
 use std::env;
 use std::io;
 use std::path::PathBuf;
@@ -45,25 +43,6 @@ pub trait Compositor {
     fn captures_offscreen(&self) -> bool {
         true
     }
-    /// The zoomed-out view of `screen`: by default a layer of the daemon's
-    /// own, see overlay.rs.
-    fn zoom_view(&mut self, screen: Screen) -> io::Result<Box<dyn ZoomView>> {
-        Ok(Box::new(Overlay::open(screen)?))
-    }
-}
-
-/// The zoomed-out view, over the screen while it lasts.
-pub trait ZoomView {
-    /// A still of the screen under the snapshots, until they are shown.
-    fn freeze(&mut self) -> io::Result<()>;
-    /// Snapshots of them, from the bottom up.
-    fn capture(&mut self, windows: &[Window]) -> io::Result<()>;
-    /// The snapshots at their place, over the real windows.
-    fn show(&mut self) -> io::Result<()>;
-    /// The canvas at `scale`, after the windows moved by `dx`, `dy`.
-    fn frame(&mut self, scale: f64, dx: i32, dy: i32) -> io::Result<()>;
-    /// Gone once what was asked of the compositor so far is on screen.
-    fn settle(&mut self) -> io::Result<()>;
 }
 
 /// Animations that would lag behind the daemon.
@@ -75,8 +54,7 @@ pub enum Animation {
 
 /// A connection to the compositor in use: Hyprland when its instance is set,
 /// else niri when its socket is, else sway when its socket is, else mango
-/// when its socket is, else labwc when its socket is, else KWin under
-/// Plasma, else Umbriel.
+/// when its socket is, else labwc when its socket is, else Umbriel.
 pub fn open() -> io::Result<Box<dyn Compositor>> {
     if hyprland::Conn::running() {
         return Ok(Box::new(hyprland::Conn::open()?));
@@ -92,9 +70,6 @@ pub fn open() -> io::Result<Box<dyn Compositor>> {
     }
     if labwc::Conn::running() {
         return Ok(Box::new(labwc::Conn::open()?));
-    }
-    if kwin::Conn::running() {
-        return Ok(Box::new(kwin::Conn::open()?));
     }
     Ok(Box::new(umbriel::Conn::open()?))
 }
@@ -115,9 +90,6 @@ pub fn watch() -> io::Result<Box<dyn Compositor>> {
     }
     if labwc::Conn::running() {
         return Ok(Box::new(labwc::Conn::watch()?));
-    }
-    if kwin::Conn::running() {
-        return Ok(Box::new(kwin::Conn::watch()?));
     }
     Ok(Box::new(umbriel::Conn::watch()?))
 }

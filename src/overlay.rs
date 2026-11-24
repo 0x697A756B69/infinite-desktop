@@ -4,7 +4,6 @@
 //! compositor itself cannot zoom, but it scales a buffer for free (viewporter), so a frame only
 //! moves and resizes subsurfaces: no client redraws anything.
 
-use crate::compositor::ZoomView;
 use crate::logic::{Screen, Window};
 use std::ffi::c_char;
 use std::fs::File;
@@ -146,35 +145,9 @@ impl Overlay {
         Ok(overlay)
     }
 
-    /// Puts `buffer` under the snapshots, over the whole screen, and waits
-    /// till it is on screen.
-    fn cover(&mut self, buffer: &wl_buffer::WlBuffer) -> io::Result<()> {
-        self.surface.attach(Some(buffer), 0, 0);
-        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
-        self.state.shown = false;
-        self.surface.frame(&self.queue.handle(), ());
-        self.surface.commit();
-        wait(&mut self.queue, &mut self.state, |s| s.shown)
-    }
-
-    fn copy(
-        &self,
-        session: &session::ExtImageCopyCaptureSessionV1,
-        buffer: &wl_buffer::WlBuffer,
-        w: i32,
-        h: i32,
-    ) {
-        let frame = session.create_frame(&self.queue.handle(), ());
-        frame.attach_buffer(buffer);
-        frame.damage_buffer(0, 0, w, h);
-        frame.capture();
-    }
-}
-
-impl ZoomView for Overlay {
     /// Covers the screen with a still of itself: windows moved meanwhile
     /// are not seen, for compositors that only capture windows on screen.
-    fn freeze(&mut self) -> io::Result<()> {
+    pub fn freeze(&mut self) -> io::Result<()> {
         let qh = &self.queue.handle();
         wait(&mut self.queue, &mut self.state, |s| s.output.is_some())?;
         let Some(output) = self.state.output.clone() else {
@@ -208,7 +181,7 @@ impl ZoomView for Overlay {
 
     /// Snapshots `windows`, bottom first, at their place on the canvas:
     /// every one, or none, as a window left out would hide without one.
-    fn capture(&mut self, windows: &[Window]) -> io::Result<()> {
+    pub fn capture(&mut self, windows: &[Window]) -> io::Result<()> {
         let qh = &self.queue.handle();
         self.state.formats = vec![(0, 0, None); windows.len()];
         let id = |s: &State, w: &Window| s.toplevels.iter().position(|(_, id)| *id == w.id);
@@ -285,17 +258,41 @@ impl ZoomView for Overlay {
 
     /// The snapshots at their place, see-through around them, on screen:
     /// over the real windows, before they hide.
-    fn show(&mut self) -> io::Result<()> {
+    pub fn show(&mut self) -> io::Result<()> {
         self.surface.attach(Some(&self.background), 0, 0);
         self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         self.frame(1.0, 0, 0)?;
         wait(&mut self.queue, &mut self.state, |s| s.shown)
     }
 
+    /// Puts `buffer` under the snapshots, over the whole screen, and waits
+    /// till it is on screen.
+    fn cover(&mut self, buffer: &wl_buffer::WlBuffer) -> io::Result<()> {
+        self.surface.attach(Some(buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        self.state.shown = false;
+        self.surface.frame(&self.queue.handle(), ());
+        self.surface.commit();
+        wait(&mut self.queue, &mut self.state, |s| s.shown)
+    }
+
+    fn copy(
+        &self,
+        session: &session::ExtImageCopyCaptureSessionV1,
+        buffer: &wl_buffer::WlBuffer,
+        w: i32,
+        h: i32,
+    ) {
+        let frame = session.create_frame(&self.queue.handle(), ());
+        frame.attach_buffer(buffer);
+        frame.damage_buffer(0, 0, w, h);
+        frame.capture();
+    }
+
     /// Draws the canvas at `scale`, after the windows moved by `dx`, `dy`, if
     /// the compositor has shown the last frame: frames never queue up behind
     /// the screen.
-    fn frame(&mut self, scale: f64, dx: i32, dy: i32) -> io::Result<()> {
+    pub fn frame(&mut self, scale: f64, dx: i32, dy: i32) -> io::Result<()> {
         for t in &mut self.thumbs {
             t.rect[0] += f64::from(dx);
             t.rect[1] += f64::from(dy);
@@ -332,7 +329,7 @@ impl ZoomView for Overlay {
     }
 
     /// Waits until what was asked of the compositor so far is on screen.
-    fn settle(&mut self) -> io::Result<()> {
+    pub fn settle(&mut self) -> io::Result<()> {
         wait(&mut self.queue, &mut self.state, |s| s.shown)?;
         self.state.shown = false;
         self.surface.frame(&self.queue.handle(), ());

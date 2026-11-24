@@ -6,9 +6,7 @@
 # sway it writes ~/.config/sway/infinite-desktop, included at the end of its
 # config (by itself with Home Manager's sway module); for mango it writes
 # ~/.config/mango/infinite-desktop.conf, sourced at the top of its config; for
-# labwc it needs Home Manager's labwc module, which writes rc.xml and autostart;
-# for Plasma it installs and enables the KWin script, starts the bridge and the
-# daemon with the session and binds the keys in kglobalshortcutsrc.
+# labwc it needs Home Manager's labwc module, which writes rc.xml and autostart.
 self: {
   config,
   options,
@@ -19,35 +17,6 @@ self: {
   cfg = config.programs.infinite-desktop;
   exe = "${cfg.package}/bin/infinite-desktop";
   kb = cfg.keybinds;
-  has = compositor: lib.elem compositor cfg.compositor;
-  # "Mod+Shift+Left" → "Meta+Shift+Left": Mod and Super are Meta, a letter in capitals
-  plasmaCombo = combo: let
-    parts = lib.splitString "+" combo;
-    mods = map (s:
-      if s == "Mod" || s == "Super"
-      then "Meta"
-      else s) (lib.init parts);
-    key = lib.last parts;
-  in
-    lib.concatStringsSep "+" (mods
-      ++ [
-        (
-          if lib.stringLength key == 1
-          then lib.toUpper key
-          else key
-        )
-      ]);
-  # "navigate left" → "infinite-desktop-navigate-left.desktop"
-  plasmaEntry = command: "infinite-desktop-${lib.replaceStrings [" "] ["-"] command}.desktop";
-  kwriteconfig = lib.getExe' pkgs.kdePackages.kconfig "kwriteconfig6";
-  autostart = name: command: ''
-    [Desktop Entry]
-    Type=Application
-    Name=${name}
-    Exec=${command}
-    OnlyShowIn=KDE;
-    X-KDE-autostart-phase=1
-  '';
   # each "Mod" in a key combination becomes keybinds.modifier
   withModifier = combo:
     lib.concatStringsSep "+" (map (s:
@@ -142,13 +111,9 @@ in {
       description = "The infinite-desktop package.";
     };
     compositor = lib.mkOption {
-      type = let
-        one = lib.types.enum ["umbriel" "hyprland" "niri" "sway" "mango" "labwc" "plasma"];
-      in
-        lib.types.coercedTo one lib.singleton (lib.types.listOf one);
-      default = ["umbriel"];
-      example = ["umbriel" "plasma"];
-      description = "Where to start the daemon and bind the keys: one compositor, or several for several sessions.";
+      type = lib.types.enum ["umbriel" "hyprland" "niri" "sway" "mango" "labwc"];
+      default = "umbriel";
+      description = "Where to start the daemon and bind the keys.";
     };
     settings = lib.mkOption {
       type = lib.types.attrsOf lib.types.anything;
@@ -199,7 +164,7 @@ in {
       xdg.configFile."infinite-desktop/config.json" = lib.mkIf (cfg.settings != {}) {
         text = builtins.toJSON cfg.settings;
       };
-      xdg.configFile."hypr/infinite-desktop.lua" = lib.mkIf (has "hyprland") {
+      xdg.configFile."hypr/infinite-desktop.lua" = lib.mkIf (cfg.compositor == "hyprland") {
         text =
           ''
             -- infinite-desktop: load it with require("infinite-desktop") in hyprland.lua
@@ -210,7 +175,7 @@ in {
           '')
           binds;
       };
-      xdg.configFile."niri/infinite-desktop.kdl" = lib.mkIf (has "niri") {
+      xdg.configFile."niri/infinite-desktop.kdl" = lib.mkIf (cfg.compositor == "niri") {
         text =
           ''
             // infinite-desktop: end your config.kdl with include optional=true "infinite-desktop.kdl"
@@ -225,7 +190,7 @@ in {
           '';
       };
     }
-    (lib.mkIf (has "sway") {
+    (lib.mkIf (cfg.compositor == "sway") {
       xdg.configFile."sway/infinite-desktop".text =
         ''
           # infinite-desktop: end your sway config with include ~/.config/sway/infinite-desktop
@@ -233,7 +198,7 @@ in {
         ''
         + lib.concatMapStrings (b: "bindsym ${swayCombo b.combo} exec ${exe} ${b.command}\n") binds;
     })
-    (lib.mkIf (has "mango") {
+    (lib.mkIf (cfg.compositor == "mango") {
       xdg.configFile."mango/infinite-desktop.conf".text =
         ''
           # infinite-desktop: start your mango config with source=~/.config/mango/infinite-desktop.conf
@@ -242,12 +207,12 @@ in {
         + lib.concatMapStrings (b: "bind=${mangoCombo b.combo},spawn,${exe} ${b.command}\n") binds;
     })
     # Home Manager's sway module writes the config: the include goes at its end
-    (lib.optionalAttrs (options ? wayland.windowManager.sway) (lib.mkIf (has "sway") {
+    (lib.optionalAttrs (options ? wayland.windowManager.sway) (lib.mkIf (cfg.compositor == "sway") {
       wayland.windowManager.sway.extraConfig = lib.mkAfter "include ~/.config/sway/infinite-desktop";
     }))
     # labwc has no include: through Home Manager's labwc module, last so
     # that our keys replace the ones bound before
-    (lib.optionalAttrs (options ? wayland.windowManager.labwc) (lib.mkIf (has "labwc") {
+    (lib.optionalAttrs (options ? wayland.windowManager.labwc) (lib.mkIf (cfg.compositor == "labwc") {
       wayland.windowManager.labwc = {
         autostart = ["${exe} daemon &"];
         rc.keyboard.keybind = lib.mkAfter (map (b: {
@@ -260,59 +225,8 @@ in {
           binds);
       };
     }))
-    (lib.mkIf (has "plasma") {
-      xdg.dataFile =
-        {
-          "kwin/scripts/infinite-desktop".source = "${cfg.package}/share/kwin/scripts/infinite-desktop";
-        }
-        # a hidden application for each key: Plasma binds keys to applications
-        // lib.listToAttrs (map (b:
-          lib.nameValuePair "applications/${plasmaEntry b.command}" {
-            text = ''
-              [Desktop Entry]
-              Type=Application
-              Name=infinite-desktop ${b.command}
-              Exec=${exe} ${b.command}
-              NoDisplay=true
-            '';
-          })
-        binds);
-      xdg.configFile."autostart/infinite-desktop-kwin-bridge.desktop".text =
-        autostart "infinite-desktop KWin bridge" "${exe} kwin-bridge";
-      xdg.configFile."autostart/infinite-desktop.desktop".text =
-        autostart "infinite-desktop" "${exe} daemon";
-      # KWin's own keys on the same combinations are unbound first, then ours
-      # bound; KWin reads both at login
-      home.activation.infiniteDesktopPlasma = lib.hm.dag.entryAfter ["writeBoundary"] (let
-        file = "${config.xdg.configHome}/kglobalshortcutsrc";
-        combos = lib.concatMapStringsSep "|" (b: plasmaCombo b.combo) binds;
-      in
-        ''
-          run ${kwriteconfig} --file kwinrc --group Plugins --key infinite-desktopEnabled true
-          if [ -f ${file} ]; then
-            run ${lib.getExe pkgs.gawk} -i inplace -v combos=${lib.escapeShellArg combos} '
-              BEGIN { n = split(combos, c, "|"); for (i = 1; i <= n; i++) ours[c[i]] = 1 }
-              /^\[/ { group = $0 }
-              group !~ /infinite-desktop-/ && /^[^#[].*=/ {
-                key = substr($0, 1, index($0, "=") - 1)
-                value = substr($0, index($0, "=") + 1)
-                comma = index(value, ",")
-                active = comma ? substr(value, 1, comma - 1) : value
-                rest = comma ? substr(value, comma) : ""
-                n = split(active, alt, "\t"); kept = ""
-                for (i = 1; i <= n; i++) if (!(alt[i] in ours)) kept = kept (kept == "" ? "" : "\t") alt[i]
-                if (kept != active) $0 = key "=" (kept == "" ? "none" : kept) rest
-              }
-              { print }' ${file}
-          fi
-        ''
-        + lib.concatMapStrings (b: ''
-          run ${kwriteconfig} --file kglobalshortcutsrc --group services --group ${plasmaEntry b.command} --key _launch ${lib.escapeShellArg (plasmaCombo b.combo)}
-        '')
-        binds);
-    })
     # only with Umbriel's module, so that Hyprland users need not have it
-    (lib.optionalAttrs (options ? programs.umbriel) (lib.mkIf (has "umbriel") {
+    (lib.optionalAttrs (options ? programs.umbriel) (lib.mkIf (cfg.compositor == "umbriel") {
       programs.umbriel.settings = {
         general.autostart = ["${exe} daemon"];
         keybinds = lib.listToAttrs (map (b: lib.nameValuePair b.combo "spawn ${exe} ${b.command}") binds);

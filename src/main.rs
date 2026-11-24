@@ -3,7 +3,6 @@ mod compositor;
 mod config;
 mod daemon;
 mod input;
-mod kwin_bridge;
 mod logic;
 mod overlay;
 
@@ -11,8 +10,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: infinite-desktop daemon [speed]
        infinite-desktop navigate|move|move-tiled|resize <left|right|up|down>
-       infinite-desktop toggle|spread
-       infinite-desktop kwin-bridge";
+       infinite-desktop toggle|spread";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,7 +21,6 @@ fn main() -> ExitCode {
             Ok(speed) => config::load().and_then(|c| daemon::run(speed, &c.pan, c.gap)),
             Err(_) => return usage(),
         },
-        ["kwin-bridge"] => kwin_bridge::run(),
         ["toggle"] => config::load().and_then(|c| commands::toggle(c.gap)),
         ["spread"] => config::load().and_then(|c| commands::spread(c.gap)),
         [cmd @ ("navigate" | "move" | "move-tiled" | "resize"), dir] => match dir.parse() {
