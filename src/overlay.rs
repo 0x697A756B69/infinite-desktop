@@ -185,9 +185,9 @@ impl Overlay {
     }
 
     /// Snapshots `windows`, bottom first, at their place on the canvas:
-    /// every one, or none, as a window left out would hide without one.
-    /// Snapshots of `windows`, drawn with `decoration` and as opaque as
-    /// `opacity` says: its active colors around the last one when `focused`.
+    /// every one, or none, as a window left out would hide without one. Drawn
+    /// with `decoration` and as opaque as `opacity` says, its active colors
+    /// around the last one when `focused`.
     pub fn capture(
         &mut self,
         windows: &[Window],
@@ -246,7 +246,7 @@ impl Overlay {
                 decoration.inactive
             };
             decorate(&mut pixels, w, h, decoration, border);
-            let alpha = opacity.get(i).copied().unwrap_or(1.0);
+            let alpha = opacity[i];
             if alpha < 1.0 {
                 pixels
                     .iter_mut()

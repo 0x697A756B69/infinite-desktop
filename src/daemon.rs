@@ -23,6 +23,7 @@ const SETTLE: Duration = Duration::from_millis(200); // udev sets mode, group, A
 /// How far right the real windows wait while the zoomed-out view shows: off
 /// screen but on their workspace, which a bar would otherwise see empty.
 const HIDE: i32 = 100_000;
+const HIDDEN_FILE: &str = "infinite-desktop-hidden"; // in $XDG_RUNTIME_DIR, by id
 const INVERT_FILE: &str = "infinite-desktop-state"; // in $XDG_RUNTIME_DIR
 
 /// What wakes the main thread: an input event, or a window opened on the
@@ -356,10 +357,10 @@ impl Zoom {
             .iter()
             .map(|w| c.opacity(w))
             .collect::<io::Result<Vec<_>>>()?;
+        let decoration = c.decoration()?;
         let captured = c
             .send(&moves(true))
-            .and_then(|()| c.decoration())
-            .and_then(|d| overlay.capture(&windows, &d, &opacity, on_top));
+            .and_then(|()| overlay.capture(&windows, &decoration, &opacity, on_top));
         c.send(&moves(false))?; // back, even when that failed half way
         captured?;
         let mut zoom = Zoom {
@@ -372,6 +373,8 @@ impl Zoom {
         zoom.overlay.show()?;
         // before the move: a half hide is undone too
         zoom.hidden = windows.into_iter().map(|w| w.id).collect();
+        // a daemon killed meanwhile leaves them for the next one
+        fs::write(runtime_path(HIDDEN_FILE)?, zoom.hidden.join("\n"))?;
         c.send(&hide(&zoom.hidden, HIDE))?;
         zoom.overlay.lift(false)?;
         Ok(zoom)
@@ -383,7 +386,7 @@ impl Zoom {
         if !self.hidden.is_empty() {
             logged(self.overlay.lift(true))?;
             let hidden = std::mem::take(&mut self.hidden); // tried once
-            c.send(&hide(&hidden, -HIDE))?;
+            logged(unhide(c, &hidden))?;
         }
         let (dx, dy) = self.moved;
         let mut actions = shift(c, None, dx, dy)?;
@@ -396,7 +399,7 @@ impl Zoom {
 impl Drop for Zoom {
     fn drop(&mut self) {
         if !self.hidden.is_empty() {
-            let shown = compositor::open().and_then(|mut c| c.send(&hide(&self.hidden, -HIDE)));
+            let shown = compositor::open().and_then(|mut c| unhide(&mut *c, &self.hidden));
             if let Err(e) = shown {
                 eprintln!("infinite-desktop: windows left hidden: {e}");
             }
@@ -406,6 +409,20 @@ impl Drop for Zoom {
             eprintln!("infinite-desktop: zoom: {e}");
         }
     }
+}
+
+/// Brings back those of `hidden` still there and still away: one closed
+/// meanwhile would fail the others.
+fn unhide(c: &mut dyn Compositor, hidden: &[String]) -> io::Result<()> {
+    let away: Vec<String> = c
+        .windows()?
+        .into_iter()
+        .filter(|w| w.x >= HIDE / 2 && hidden.contains(&w.id))
+        .map(|w| w.id)
+        .collect();
+    c.send(&hide(&away, -HIDE))?;
+    let _ = fs::remove_file(runtime_path(HIDDEN_FILE)?); // none when the open failed
+    Ok(())
 }
 
 /// Moves `windows` right by `dx`: away from the screen, or back.
@@ -453,13 +470,9 @@ fn restore() {
         let _ = c.animate(Animation::Moves, true);
         let _ = c.animate(Animation::Layers, true);
         // those a daemon killed while zoomed out left away
-        if let Ok(windows) = c.windows() {
-            let away: Vec<String> = windows
-                .into_iter()
-                .filter(|w| w.x >= HIDE / 2)
-                .map(|w| w.id)
-                .collect();
-            let _ = c.send(&hide(&away, -HIDE));
+        if let Ok(hidden) = runtime_path(HIDDEN_FILE).and_then(fs::read_to_string) {
+            let hidden: Vec<String> = hidden.lines().map(String::from).collect();
+            let _ = unhide(&mut *c, &hidden);
         }
     }
 }

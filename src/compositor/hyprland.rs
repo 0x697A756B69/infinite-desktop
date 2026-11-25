@@ -202,11 +202,11 @@ impl Compositor for Conn {
     /// of its own: the rice's layers keep their animations.
     fn animate(&mut self, animation: Animation, on: bool) -> io::Result<()> {
         let code = match (animation, on) {
-            (Animation::Layers, true) => return Ok(()),
+            (Animation::Layers, true) => return Ok(()), // the rule only touches the view
             (Animation::Layers, false) => r#"hl.layer_rule({ name = "infinite-desktop", match = { namespace = "^infinite-desktop$" }, no_anim = true })"#.to_string(),
             (Animation::Moves, true) => {
                 let own = self.turned_off.take();
-                match restore(&MOVES, self.json("animations")?, own.as_ref())? {
+                match restore(self.json("animations")?, own.as_ref())? {
                     Some(code) => code,
                     None => return Ok(()),
                 }
@@ -333,12 +333,10 @@ const MOVES: [&str; 3] = ["windowsMove", "windows", "global"];
 /// Lua that turns the leaf back on as the user had it: `own`, its settings
 /// before the daemon turned it off, else those of its nearest set ancestor
 /// (a daemon that died left it off); none if it is on already.
-fn restore(chain: &[&str], animations: Value, own: Option<&Leaf>) -> io::Result<Option<String>> {
-    let [leaf, parents @ ..] = chain else {
-        return Ok(None);
-    };
+fn restore(animations: Value, own: Option<&Leaf>) -> io::Result<Option<String>> {
+    let [leaf, parents @ ..] = MOVES;
     let (all, _beziers): (Vec<Leaf>, Value) = serde_json::from_value(animations)?;
-    if all.iter().any(|l| l.name == *leaf && l.enabled) {
+    if all.iter().any(|l| l.name == leaf && l.enabled) {
         return Ok(None);
     }
     let ancestor = || {
@@ -591,7 +589,7 @@ mod tests {
             []
         ]);
         assert_eq!(
-            restore(&MOVES, animations.clone(), None).unwrap().unwrap(),
+            restore(animations.clone(), None).unwrap().unwrap(),
             r#"hl.animation({ leaf = "windowsMove", enabled = true, speed = 8, bezier = "default" })"#
         );
         // turned off by this daemon: back exactly as the user had it
@@ -599,13 +597,13 @@ mod tests {
             "bezier": "mine", "enabled": true, "speed": 3.0, "style": ""}))
         .unwrap();
         assert_eq!(
-            restore(&MOVES, animations, Some(&own)).unwrap().unwrap(),
+            restore(animations, Some(&own)).unwrap().unwrap(),
             r#"hl.animation({ leaf = "windowsMove", enabled = true, speed = 3, bezier = "mine" })"#
         );
         // on already: the user's settings are left alone
         let on = json!([[leaf("windows", true, 2.0), {"name": "windowsMove", "overridden": true,
             "bezier": "mine", "enabled": true, "speed": 3.0, "style": ""}], []]);
-        assert_eq!(restore(&MOVES, on, None).unwrap(), None);
+        assert_eq!(restore(on, None).unwrap(), None);
     }
 
     #[test]
@@ -615,7 +613,7 @@ mod tests {
             {"name": "windows", "overridden": true, "bezier": "", "enabled": true, "speed": 4.79, "style": "popin 87%"}
         ], []]);
         assert_eq!(
-            restore(&MOVES, animations, None).unwrap().unwrap(),
+            restore(animations, None).unwrap().unwrap(),
             r#"hl.animation({ leaf = "windowsMove", enabled = true, speed = 4.79, style = "popin 87%" })"#
         );
     }
