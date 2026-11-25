@@ -110,10 +110,9 @@ pub enum Action {
     FocusDir { dir: Dir },
     MoveTiled { dir: Dir },
     ToggleFloating { window: String },
-    ShowDesktop,      // hides the floating windows of the workspace, or gives them back
-    Columns,          // the active workspace tiles in scrolling columns
-    ColumnMoveToLast, // the focused column
-    ConsumeLeft,      // stacks the focused window into the column on its left
+    Columns,                    // the active workspace tiles in scrolling columns
+    ColumnMoveToLast,           // the focused column
+    ConsumeLeft,                // stacks the focused window into the column on its left
     SetWidth { fraction: f64 }, // of the focused column, of the tiling width
 }
 

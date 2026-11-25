@@ -22,7 +22,6 @@ use std::time::Duration;
 
 /// The tag the floating windows wait on while the zoomed-out view shows:
 /// mango's special tag, out of sight until the user calls it.
-const STASH: u32 = 0;
 /// What mango leaves of a screen's width to its scroller columns, with its
 /// default struts (20 on each side) and gap between windows (5).
 const SCROLLER_MARGIN: i32 = 2 * 20 + 5;
@@ -168,11 +167,6 @@ impl Conn {
                 | Action::Focus { .. }
         );
         let commands = match a {
-            Action::ShowDesktop => {
-                let windows = self.windows()?;
-                let workspace = self.active_workspace()?;
-                show_desktop(&windows, &self.clients, &workspace)
-            }
             Action::ColumnMoveToLast => return self.column_move_to_last(),
             _ => command(a, &mut self.clients)?,
         };
@@ -283,18 +277,6 @@ impl Compositor for Conn {
         self.run(&commands)
     }
 
-    /// Those on each monitor's stash: `ShowDesktop` alone would hide the
-    /// others instead.
-    fn show_hidden(&mut self) -> io::Result<()> {
-        let windows = self.windows()?;
-        let commands: Vec<String> = self
-            .monitors()?
-            .iter()
-            .flat_map(|m| bring_back(&windows, &self.clients, &shown(m)))
-            .collect();
-        self.run(&commands)
-    }
-
     /// The first call answers at once: the list to start from. mango sends
     /// the clients at each move too: wait for one that changes their shape.
     fn next_windows(&mut self) -> io::Result<Vec<Window>> {
@@ -358,14 +340,8 @@ fn shown(m: &Monitor) -> String {
     workspace(&m.name, m.active_tags.first().copied().unwrap_or(1))
 }
 
-/// The monitor and the tag of a workspace.
-fn split(workspace: &str) -> (&str, &str) {
-    workspace.rsplit_once(':').unwrap_or(("", workspace))
-}
-
 /// The windows, and the clients they are. A window on several tags is on
-/// the one its monitor shows, else the first; the special tag is 0, the
-/// stash.
+/// the one its monitor shows, else the first; the special tag is 0.
 fn windows_from(raw: &[Raw], monitors: &[Monitor]) -> (Vec<Window>, Clients) {
     let mut windows = Vec::new();
     let mut clients = HashMap::new();
@@ -473,7 +449,7 @@ fn command(action: &Action, clients: &mut Clients) -> io::Result<Vec<String>> {
         Action::ConsumeLeft => Ok(vec!["scroller_stack,left".into()]),
         Action::SetWidth { fraction } => Ok(vec![format!("set_proportion,{fraction}")]),
         // `send` reads the windows for them
-        Action::ColumnMoveToLast | Action::ShowDesktop => Ok(Vec::new()),
+        Action::ColumnMoveToLast => Ok(Vec::new()),
     }
 }
 
@@ -487,49 +463,6 @@ fn move_by(clients: &mut Clients, window: &str, dx: i32, dy: i32) -> io::Result<
     clients.insert(window.to_string(), moved);
     let (dx, dy) = (offset(dx), offset(dy));
     Ok(vec![format!("movewin,{dx},{dy} client,{}", c.id)])
-}
-
-/// Hides the floating windows of `here` on its monitor's stash, or brings
-/// back those on it.
-fn show_desktop(windows: &[Window], clients: &Clients, here: &str) -> Vec<String> {
-    let back = bring_back(windows, clients, here);
-    if !back.is_empty() {
-        return back;
-    }
-    let stash = STASH.to_string();
-    moved(
-        windows,
-        clients,
-        |w| w.workspace == here && w.floating,
-        &stash,
-    )
-}
-
-/// The floating windows on the stash of `here`'s monitor: a tiled one
-/// there is the user's.
-fn bring_back(windows: &[Window], clients: &Clients, here: &str) -> Vec<String> {
-    let (monitor, tag) = split(here);
-    let stash = workspace(monitor, STASH);
-    moved(
-        windows,
-        clients,
-        |w| w.workspace == stash && w.floating,
-        tag,
-    )
-}
-
-fn moved(
-    windows: &[Window],
-    clients: &Clients,
-    which: impl Fn(&Window) -> bool,
-    tag: &str,
-) -> Vec<String> {
-    windows
-        .iter()
-        .filter(|w| which(w))
-        .filter_map(|w| clients.get(&w.id))
-        .map(|c| format!("tagsilent,{tag} client,{}", c.id))
-        .collect()
 }
 
 #[cfg(test)]
@@ -622,21 +555,6 @@ mod tests {
         assert_eq!((clients["b"].x, clients["b"].y), (-595, 25));
         let gone = Action::Focus { window: "z".into() };
         assert!(command(&gone, &mut clients).is_err());
-    }
-
-    #[test]
-    fn the_stash_is_the_special_tag_of_the_monitor() {
-        let (windows, clients) = windows_from(&raw(), &monitors());
-        // a floating window on this monitor's stash comes back first
-        assert_eq!(
-            show_desktop(&windows, &clients, "DP-1:1"),
-            ["tagsilent,1 client,4"]
-        );
-        let none: Vec<Window> = windows.into_iter().filter(|w| w.id != "c").collect();
-        assert_eq!(
-            show_desktop(&none, &clients, "DP-1:1"),
-            ["tagsilent,0 client,2"]
-        );
     }
 
     #[test]

@@ -8,20 +8,15 @@
 //! a screen: the canvas's windows snap there from left to right, in halves
 //! then quarters. Its workspaces are global.
 
-use super::{runtime_path, Animation, Compositor};
+use super::{Animation, Compositor};
 use crate::logic::{Action, Dir, Screen, Window};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::env;
-use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
-
-/// The windows the zoomed-out view hid, by identifier: a daemon killed
-/// meanwhile leaves them there for the next one.
-const HIDDEN: &str = "infinite-desktop-labwc-hidden";
 
 pub struct Conn {
     events: Option<BufReader<UnixStream>>, // on a `watch` connection
@@ -168,56 +163,6 @@ impl Conn {
     fn output(&self) -> io::Result<Output> {
         focused_output(&self.state()?)
     }
-
-    /// The views read first unless the known ones will do: the pan sends
-    /// many moves at each frame.
-    fn send_part(&mut self, actions: &[Action]) -> io::Result<()> {
-        if actions.is_empty() {
-            return Ok(());
-        }
-        let outputs = if known(actions, &self.views) {
-            Vec::new()
-        } else {
-            self.read()?.1.outputs
-        };
-        let done = self.run(&commands(actions, &self.views, &outputs)?);
-        if done.is_err() {
-            self.views.clear(); // a window may have gone: read them again next time
-        }
-        done
-    }
-
-    /// Hides the floating windows of the workspace, or gives back those it hid.
-    fn show_desktop(&mut self) -> io::Result<()> {
-        if self.bring_back()? {
-            return Ok(());
-        }
-        let (views, state) = self.read()?;
-        let hide: Vec<&View> = views
-            .iter()
-            .filter(|v| !v.identifier.is_empty() && v.floating && !v.minimized)
-            .filter(|v| v.omnipresent || v.workspace == state.workspace)
-            .collect();
-        // written even empty: the next call is the one that gives back, not a
-        // second hide of the windows that opened meanwhile
-        let ids: Vec<&str> = hide.iter().map(|v| v.identifier.as_str()).collect();
-        fs::write(runtime_path(HIDDEN)?, ids.join("\n"))?;
-        let commands: Vec<String> = hide.iter().map(|v| format!("{} Iconify", v.id)).collect();
-        self.run(&commands)
-    }
-
-    /// Whether some were hidden: those still there come back, the bottom one
-    /// first so that they stack as they did.
-    fn bring_back(&mut self) -> io::Result<bool> {
-        let path = runtime_path(HIDDEN)?;
-        let Ok(hidden) = fs::read_to_string(&path) else {
-            return Ok(false);
-        };
-        let (views, _) = self.read()?;
-        self.run(&bring_back(&views, &hidden))?;
-        fs::remove_file(&path)?; // kept until they are back
-        Ok(true)
-    }
 }
 
 impl Compositor for Conn {
@@ -271,22 +216,22 @@ impl Compositor for Conn {
         Ok(())
     }
 
-    /// Each part on one connection, the first error kept.
+    /// The views read first unless the known ones will do: the pan sends
+    /// many moves at each frame.
     fn send(&mut self, actions: &[Action]) -> io::Result<()> {
-        let mut first = Ok(());
-        // in order: each `ShowDesktop` before the part after it
-        for (i, part) in actions.split(|a| *a == Action::ShowDesktop).enumerate() {
-            let done = if i == 0 { Ok(()) } else { self.show_desktop() };
-            let done = done.and_then(|()| self.send_part(part));
-            if first.is_ok() {
-                first = done;
-            }
+        if actions.is_empty() {
+            return Ok(());
         }
-        first
-    }
-
-    fn show_hidden(&mut self) -> io::Result<()> {
-        self.bring_back().map(drop)
+        let outputs = if known(actions, &self.views) {
+            Vec::new()
+        } else {
+            self.read()?.1.outputs
+        };
+        let done = self.run(&commands(actions, &self.views, &outputs)?);
+        if done.is_err() {
+            self.views.clear(); // a window may have gone: read them again next time
+        }
+        done
     }
 
     /// The first call answers at once: the list to start from. labwc sends
@@ -398,7 +343,7 @@ fn known(actions: &[Action], views: &Views) -> bool {
     })
 }
 
-/// The commands for them, but `ShowDesktop`; the windows that leave the
+/// The commands for them; the windows that leave the
 /// canvas snap together, at the end.
 fn commands(actions: &[Action], views: &Views, outputs: &[Output]) -> io::Result<Vec<String>> {
     let view = |window: &String| {
@@ -438,8 +383,7 @@ fn commands(actions: &[Action], views: &Views, outputs: &[Output]) -> io::Result
             Action::Columns
             | Action::ColumnMoveToLast
             | Action::ConsumeLeft
-            | Action::SetWidth { .. }
-            | Action::ShowDesktop => {}
+            | Action::SetWidth { .. } => {}
         }
     }
     let output = (outputs.len() > 1)
@@ -552,18 +496,6 @@ fn snaps(mut views: Vec<&View>) -> Vec<(&View, &'static str)> {
         }
     }
     snaps
-}
-
-/// Those of `hidden` still minimized, from the bottom of the stack up:
-/// labwc lists them from the top.
-fn bring_back(views: &[View], hidden: &str) -> Vec<String> {
-    let hidden: Vec<&str> = hidden.lines().collect();
-    views
-        .iter()
-        .rev()
-        .filter(|v| v.minimized && hidden.contains(&v.identifier.as_str()))
-        .map(|v| format!("{} Focus", v.id))
-        .collect()
 }
 
 #[cfg(test)]
@@ -751,15 +683,6 @@ mod tests {
             ["2 Focus", "2 Raise"]
         );
         assert!(c(&[Action::FocusDir { dir: Dir::Left }], &v).is_empty());
-    }
-
-    #[test]
-    fn hidden_windows_come_back_bottom_first() {
-        let mut v = views();
-        v[1].minimized = true; // a, under c
-        v[0].minimized = true;
-        assert_eq!(bring_back(&v, "c\na\nd"), ["4 Focus", "0 Focus", "3 Focus"]);
-        assert!(bring_back(&v, "").is_empty());
     }
 
     #[test]

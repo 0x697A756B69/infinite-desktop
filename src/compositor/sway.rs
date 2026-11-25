@@ -19,8 +19,6 @@ use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
 
-/// The workspace the floating windows wait on while the zoomed-out view shows.
-const STASH: &str = "infinite-desktop";
 /// Where sway keeps the scratchpad: its windows count as minimized.
 const SCRATCHPAD: &str = "__i3_scratch";
 /// How far a window may end from the size it is given: it can round its
@@ -274,14 +272,11 @@ impl Compositor for Conn {
                 continue;
             }
             self.run(&commands)?;
-            let workspace = self.active_workspace()?;
             let tree = self.tree()?;
-            let (windows, cons) = windows_from(&tree);
-            self.cons = cons; // a window that floated got a title bar
+            self.cons = windows_from(&tree).1; // a window that floated got a title bar
             commands = match a {
                 Action::ColumnMoveToLast => column_move_to_last(&tree),
-                Action::ConsumeLeft => consume_left(&tree),
-                _ => show_desktop(&windows, &self.cons, &workspace),
+                _ => consume_left(&tree),
             };
         }
         self.run(&commands)?;
@@ -331,14 +326,6 @@ impl Compositor for Conn {
             self.run(&commands)?;
         }
         Ok(())
-    }
-
-    /// Those on the stash: `ShowDesktop` alone would hide the others instead.
-    fn show_hidden(&mut self) -> io::Result<()> {
-        let windows = self.windows()?;
-        let workspace = self.active_workspace()?;
-        let commands = bring_back(&windows, &self.cons, &workspace);
-        self.run(&commands)
     }
 
     /// The first call answers at once: the list to start from.
@@ -527,7 +514,7 @@ fn command(action: &Action, cons: &Cons) -> io::Result<Option<Vec<String>>> {
             (fraction * 100.0).round() as i32
         )]),
         // `send` reads the tree for them
-        Action::ColumnMoveToLast | Action::ConsumeLeft | Action::ShowDesktop => return Ok(None),
+        Action::ColumnMoveToLast | Action::ConsumeLeft => return Ok(None),
     }?;
     Ok(Some(commands))
 }
@@ -603,41 +590,6 @@ fn consume_left(tree: &Node) -> Vec<String> {
     }
     commands.push(format!("[con_id={}] move left", workspace.nodes[i].id));
     commands
-}
-
-/// Hides the floating windows of `workspace` on the stash, or brings back
-/// those on it. sway makes the stash when a window goes there and removes
-/// it once empty: a stash left by a killed daemon is found by its name.
-fn show_desktop(windows: &[Window], cons: &Cons, workspace: &str) -> Vec<String> {
-    let back = bring_back(windows, cons, workspace);
-    if !back.is_empty() {
-        return back;
-    }
-    moved(
-        windows,
-        cons,
-        |w| w.workspace == workspace && w.floating,
-        STASH,
-    )
-}
-
-fn bring_back(windows: &[Window], cons: &Cons, workspace: &str) -> Vec<String> {
-    moved(windows, cons, |w| w.workspace == STASH, workspace)
-}
-
-fn moved(
-    windows: &[Window],
-    cons: &Cons,
-    which: impl Fn(&Window) -> bool,
-    to: &str,
-) -> Vec<String> {
-    let to = serde_json::to_string(to).unwrap_or_default();
-    windows
-        .iter()
-        .filter(|w| which(w))
-        .filter_map(|w| cons.get(&w.id))
-        .map(|c| format!("[con_id={}] move container to workspace {to}", c.id))
-        .collect()
 }
 
 #[cfg(test)]
@@ -788,20 +740,6 @@ mod tests {
             ["[con_id=7] resize set width 504 px height 330 px"]
         );
         assert!(size_to(&tree(), "z", 500, 300).is_empty());
-    }
-
-    #[test]
-    fn show_desktop_stashes_then_brings_back() {
-        let (mut windows, cons) = windows_from(&tree());
-        assert_eq!(
-            show_desktop(&windows, &cons, "1"),
-            [r#"[con_id=7] move container to workspace "infinite-desktop""#]
-        );
-        windows.iter_mut().find(|w| w.id == "c").unwrap().workspace = STASH.into();
-        assert_eq!(
-            show_desktop(&windows, &cons, "1"),
-            [r#"[con_id=7] move container to workspace "1""#]
-        );
     }
 
     #[test]

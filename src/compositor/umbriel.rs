@@ -257,7 +257,6 @@ fn to_json(action: &Action, area: &Area) -> Value {
         Action::ToggleFloating { window } => {
             json!({"action": "window-toggle-floating", "window": window})
         }
-        Action::ShowDesktop => json!({"action": "workspace-toggle-show-desktop"}),
         Action::Columns => json!({"action": "workspace-set-layout", "layout": "scrolling"}),
         Action::ColumnMoveToLast => json!({"action": "column-move-to-last"}),
         Action::ConsumeLeft => json!({"action": "window-consume-left"}),
@@ -324,10 +323,6 @@ mod tests {
             (
                 Action::ToggleFloating { window: id() },
                 json!({"cmd": "action", "action": "window-toggle-floating", "window": "a"}),
-            ),
-            (
-                Action::ShowDesktop,
-                json!({"cmd": "action", "action": "workspace-toggle-show-desktop"}),
             ),
             (
                 Action::Columns,

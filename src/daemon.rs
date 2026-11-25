@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 const DRAG_FRAME: Duration = Duration::from_millis(16);
 const MAX_FRAME: Duration = Duration::from_millis(50); // a stall must not jump
 const SETTLE: Duration = Duration::from_millis(200); // udev sets mode, group, ACL in steps
+/// How far right the real windows wait while the zoomed-out view shows: off
+/// screen but on their workspace, which a bar would otherwise see empty.
+const HIDE: i32 = 100_000;
 const INVERT_FILE: &str = "infinite-desktop-state"; // in $XDG_RUNTIME_DIR
 
 /// What wakes the main thread: an input event, or a window opened on the
@@ -310,7 +313,7 @@ fn gesture(
 struct Zoom {
     overlay: Overlay,
     scale: f64,
-    hidden: bool,            // the real windows: then they come back when it goes
+    hidden: Vec<String>,     // the real windows: they come back when it goes
     moved: (i32, i32),       // by the pan meanwhile
     focused: Option<String>, // given back at the end
 }
@@ -324,6 +327,9 @@ impl Zoom {
         let mut windows = c.windows()?;
         windows.retain(|w| w.floating && !w.fullscreen && w.workspace == workspace);
         windows.sort_by_key(|w| Some(&w.id) == focused.as_ref());
+        let on_top = windows
+            .last()
+            .is_some_and(|w| Some(&w.id) == focused.as_ref());
         let screen = c.screen()?;
         let mut overlay = Overlay::open(screen)?;
         // a compositor that only captures windows on screen: bring the others
@@ -346,30 +352,38 @@ impl Zoom {
         if !away.is_empty() {
             overlay.freeze()?;
         }
+        let opacity = windows
+            .iter()
+            .map(|w| c.opacity(w))
+            .collect::<io::Result<Vec<_>>>()?;
         let captured = c
             .send(&moves(true))
-            .and_then(|()| overlay.capture(&windows));
+            .and_then(|()| c.decoration())
+            .and_then(|d| overlay.capture(&windows, &d, &opacity, on_top));
         c.send(&moves(false))?; // back, even when that failed half way
         captured?;
         let mut zoom = Zoom {
             overlay,
             scale: 1.0,
-            hidden: false,
+            hidden: Vec::new(),
             moved: (0, 0),
             focused,
         };
         zoom.overlay.show()?;
-        zoom.hidden = true; // before the toggle: a half hide is undone too
-        c.send(&[Action::ShowDesktop])?;
+        // before the move: a half hide is undone too
+        zoom.hidden = windows.into_iter().map(|w| w.id).collect();
+        c.send(&hide(&zoom.hidden, HIDE))?;
+        zoom.overlay.lift(false)?;
         Ok(zoom)
     }
 
     /// Brings the real windows back, where the pan took the view meanwhile,
     /// with the focus; the view goes once they are on screen under it.
     fn close(mut self, c: &mut dyn Compositor) -> io::Result<()> {
-        if self.hidden {
-            self.hidden = false; // tried once: a second toggle would hide them again
-            c.send(&[Action::ShowDesktop])?;
+        if !self.hidden.is_empty() {
+            logged(self.overlay.lift(true))?;
+            let hidden = std::mem::take(&mut self.hidden); // tried once
+            c.send(&hide(&hidden, -HIDE))?;
         }
         let (dx, dy) = self.moved;
         let mut actions = shift(c, None, dx, dy)?;
@@ -381,8 +395,8 @@ impl Zoom {
 
 impl Drop for Zoom {
     fn drop(&mut self) {
-        if self.hidden {
-            let shown = compositor::open().and_then(|mut c| c.send(&[Action::ShowDesktop]));
+        if !self.hidden.is_empty() {
+            let shown = compositor::open().and_then(|mut c| c.send(&hide(&self.hidden, -HIDE)));
             if let Err(e) = shown {
                 eprintln!("infinite-desktop: windows left hidden: {e}");
             }
@@ -392,6 +406,18 @@ impl Drop for Zoom {
             eprintln!("infinite-desktop: zoom: {e}");
         }
     }
+}
+
+/// Moves `windows` right by `dx`: away from the screen, or back.
+fn hide(windows: &[String], dx: i32) -> Vec<Action> {
+    windows
+        .iter()
+        .map(|id| Action::MoveBy {
+            window: id.clone(),
+            dx,
+            dy: 0,
+        })
+        .collect()
 }
 
 /// Moves the floating windows of the active workspace, read afresh like the Python.
@@ -426,7 +452,15 @@ fn restore() {
     if let Ok(mut c) = compositor::open() {
         let _ = c.animate(Animation::Moves, true);
         let _ = c.animate(Animation::Layers, true);
-        let _ = c.show_hidden();
+        // those a daemon killed while zoomed out left away
+        if let Ok(windows) = c.windows() {
+            let away: Vec<String> = windows
+                .into_iter()
+                .filter(|w| w.x >= HIDE / 2)
+                .map(|w| w.id)
+                .collect();
+            let _ = c.send(&hide(&away, -HIDE));
+        }
     }
 }
 

@@ -29,11 +29,6 @@ pub trait Compositor {
     fn send(&mut self, actions: &[Action]) -> io::Result<()>;
     /// Every window, at the next change to any of them: on a `watch` connection.
     fn next_windows(&mut self) -> io::Result<Vec<Window>>;
-    /// Brings back the windows that a daemon killed while zoomed out left
-    /// hidden, when the compositor can tell which they are.
-    fn show_hidden(&mut self) -> io::Result<()> {
-        Ok(())
-    }
     /// Gives the windows that just floated their size on the canvas, by id,
     /// when the compositor forgets it while they tile.
     fn restore_sizes(&mut self, _sizes: &[(String, i32, i32)]) -> io::Result<()> {
@@ -43,6 +38,36 @@ pub trait Compositor {
     fn captures_offscreen(&self) -> bool {
         true
     }
+    /// What the compositor draws around a window and a capture leaves out.
+    fn decoration(&mut self) -> io::Result<Decoration> {
+        Ok(Decoration::default())
+    }
+    /// How opaque the compositor draws `window`, from 0 to 1.
+    fn opacity(&mut self, _window: &Window) -> io::Result<f64> {
+        Ok(1.0)
+    }
+}
+
+/// Rounded corners, a border and a shadow, for the snapshots of the
+/// zoomed-out view to look like the windows: none by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Decoration {
+    pub rounding: f64,
+    pub power: f64, // of the corner curve: 2 is a circle
+    pub border: f64,
+    pub active: [u8; 4], // premultiplied, in the bytes order of ARGB8888: b, g, r, a
+    pub inactive: [u8; 4],
+    pub shadow: Option<Shadow>,
+}
+
+/// The shadow around a window, fading out over `range` pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Shadow {
+    pub range: f64,
+    pub power: f64, // of the fade: higher hugs the window closer
+    pub offset: (f64, f64),
+    pub active: [u8; 4], // premultiplied, like the border colors
+    pub inactive: [u8; 4],
 }
 
 /// Animations that would lag behind the daemon.

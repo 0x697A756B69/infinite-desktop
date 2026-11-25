@@ -1,9 +1,10 @@
-//! The zoomed-out view: a clear layer over the whole screen where the
+//! The zoomed-out view: a clear layer over the wallpaper, under the bars, where the
 //! compositor draws a snapshot of each window, scaled around the screen
 //! center; the caller hides the real windows so that the wallpaper shows. The
 //! compositor itself cannot zoom, but it scales a buffer for free (viewporter), so a frame only
 //! moves and resizes subsurfaces: no client redraws anything.
 
+use crate::compositor::{Decoration, Shadow};
 use crate::logic::{Screen, Window};
 use std::ffi::c_char;
 use std::fs::File;
@@ -16,6 +17,7 @@ use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::wl_shm::{self, Format};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm_pool};
 use wayland_client::protocol::{wl_output, wl_subcompositor, wl_subsurface, wl_surface};
+use wayland_client::Proxy;
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, EventQueue};
 use wayland_client::{QueueHandle, WEnum};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
@@ -42,6 +44,7 @@ pub struct Overlay {
     state: State,
     screen: Screen,
     surface: wl_surface::WlSurface,
+    layer: layer_surface::ZwlrLayerSurfaceV1,
     background: wl_buffer::WlBuffer, // see-through
     globals: Globals,
     thumbs: Vec<Thumb>,
@@ -115,6 +118,7 @@ impl Overlay {
         let layer = layers.get_layer_surface(
             &surface,
             None,
+            // over the windows while they move for their snapshots and hide
             layer_shell::Layer::Overlay,
             "infinite-desktop".into(),
             qh,
@@ -137,6 +141,7 @@ impl Overlay {
             state,
             screen,
             surface,
+            layer,
             background,
             globals: found,
             thumbs: Vec::new(),
@@ -181,7 +186,15 @@ impl Overlay {
 
     /// Snapshots `windows`, bottom first, at their place on the canvas:
     /// every one, or none, as a window left out would hide without one.
-    pub fn capture(&mut self, windows: &[Window]) -> io::Result<()> {
+    /// Snapshots of `windows`, drawn with `decoration` and as opaque as
+    /// `opacity` says: its active colors around the last one when `focused`.
+    pub fn capture(
+        &mut self,
+        windows: &[Window],
+        decoration: &Decoration,
+        opacity: &[f64],
+        focused: bool,
+    ) -> io::Result<()> {
         let qh = &self.queue.handle();
         self.state.formats = vec![(0, 0, None); windows.len()];
         let id = |s: &State, w: &Window| s.toplevels.iter().position(|(_, id)| *id == w.id);
@@ -217,43 +230,89 @@ impl Overlay {
         if self.state.failed {
             return Err(io::Error::other("a window could not be captured"));
         }
-        for ((capture, file, (mut w, mut h, format)), window) in captures.into_iter().zip(windows) {
+        let last = windows.len().saturating_sub(1);
+        let captured = captures.into_iter().zip(windows).enumerate();
+        for (i, ((capture, file, (w, h, format)), window)) in captured {
             let mut pixels = vec![0; (w * h * 4) as usize];
             file.read_exact_at(&mut pixels, 0)?;
             capture.destroy(); // copied out: its memory goes with the file
-            let mut levels = Vec::new();
-            for level in 0..=2 {
-                if level > 0 && w > 1 && h > 1 {
-                    pixels = half(&pixels, w, h);
-                    (w, h) = (w / 2, h / 2);
-                }
-                let padded = pad(&pixels, w, h, format == Format::Xrgb8888);
-                let m = 2 * MARGIN as i32;
-                let (snapshot, _) = buffer(
-                    &self.globals.shm,
-                    qh,
-                    w + m,
-                    h + m,
-                    Format::Argb8888,
-                    &padded,
-                )?;
-                levels.push((snapshot, (w, h)));
+            if format == Format::Xrgb8888 {
+                pixels.chunks_mut(4).for_each(|p| p[3] = 255);
             }
-            let thumb = self.globals.compositor.create_surface(qh, ());
-            let (sx, sy) = (self.screen.x, self.screen.y);
-            self.thumbs.push(Thumb {
-                sub: self
-                    .globals
-                    .subcompositor
-                    .get_subsurface(&thumb, &self.surface, qh, ()),
-                viewport: self.globals.viewporter.get_viewport(&thumb, qh, ()),
-                surface: thumb,
-                rect: [window.x - sx, window.y - sy, window.w, window.h].map(f64::from),
-                levels,
-                level: usize::MAX,
-            });
+            let active = focused && i == last;
+            let border = if active {
+                decoration.active
+            } else {
+                decoration.inactive
+            };
+            decorate(&mut pixels, w, h, decoration, border);
+            let alpha = opacity.get(i).copied().unwrap_or(1.0);
+            if alpha < 1.0 {
+                pixels
+                    .iter_mut()
+                    .for_each(|p| *p = (f64::from(*p) * alpha).round() as u8);
+            }
+            let rect = [
+                window.x - self.screen.x,
+                window.y - self.screen.y,
+                window.w,
+                window.h,
+            ]
+            .map(f64::from);
+            if let Some(s) = &decoration.shadow {
+                let color = if active { s.active } else { s.inactive };
+                let (shade, sw, sh) = shadow(w, h, decoration.rounding, decoration.power, s, color);
+                let r = s.range.ceil();
+                let at = [rect[0] - r + s.offset.0, rect[1] - r + s.offset.1];
+                let thumb =
+                    self.thumb(shade, sw, sh, [at[0], at[1], f64::from(sw), f64::from(sh)])?;
+                self.thumbs.push(thumb);
+            }
+            let thumb = self.thumb(pixels, w, h, rect)?;
+            self.thumbs.push(thumb);
         }
         Ok(())
+    }
+
+    /// A subsurface showing the `w`×`h` `pixels` over `rect` of the screen.
+    fn thumb(
+        &mut self,
+        mut pixels: Vec<u8>,
+        mut w: i32,
+        mut h: i32,
+        rect: [f64; 4],
+    ) -> io::Result<Thumb> {
+        let qh = &self.queue.handle();
+        let mut levels = Vec::new();
+        for level in 0..=2 {
+            if level > 0 && w > 1 && h > 1 {
+                pixels = half(&pixels, w, h);
+                (w, h) = (w / 2, h / 2);
+            }
+            let padded = pad(&pixels, w, h);
+            let m = 2 * MARGIN as i32;
+            let (snapshot, _) = buffer(
+                &self.globals.shm,
+                qh,
+                w + m,
+                h + m,
+                Format::Argb8888,
+                &padded,
+            )?;
+            levels.push((snapshot, (w, h)));
+        }
+        let surface = self.globals.compositor.create_surface(qh, ());
+        Ok(Thumb {
+            sub: self
+                .globals
+                .subcompositor
+                .get_subsurface(&surface, &self.surface, qh, ()),
+            viewport: self.globals.viewporter.get_viewport(&surface, qh, ()),
+            surface,
+            rect,
+            levels,
+            level: usize::MAX,
+        })
     }
 
     /// The snapshots at their place, see-through around them, on screen:
@@ -309,13 +368,26 @@ impl Overlay {
             f64::from(self.screen.h) / 2.0,
         );
         let level = ((1.0 / scale).log2().floor() as usize).min(2);
+        let screen = (self.screen.w, self.screen.h);
         for t in &mut self.thumbs {
+            let (dest, source) = place(t.rect, center, scale);
+            let Some(([x, y, w, h], source)) = clip(dest, source, screen) else {
+                if t.level != usize::MAX {
+                    t.level = usize::MAX; // off screen: shown again with a buffer
+                    t.surface.attach(None, 0, 0);
+                    t.surface.commit();
+                }
+                continue;
+            };
             if level != t.level {
                 t.level = level;
                 t.surface.attach(Some(&t.levels[level].0), 0, 0);
                 t.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            } else {
+                // Hyprland applies a new viewport only with a buffer attached
+                t.surface.attach(Some(&t.levels[level].0), 0, 0);
+                t.surface.damage_buffer(0, 0, 1, 1);
             }
-            let ([x, y, w, h], source) = place(t.rect, center, scale);
             let [sx, sy, sw, sh] = to_buffer(source, (t.rect[2], t.rect[3]), t.levels[level].1);
             t.sub.set_position(x, y);
             t.viewport.set_source(sx, sy, sw, sh);
@@ -326,6 +398,21 @@ impl Overlay {
         self.surface.frame(&self.queue.handle(), ());
         self.surface.commit();
         self.queue.flush().map_err(io::Error::other)
+    }
+
+    /// Under the windows and panels, once the windows are hidden: the bar
+    /// stays on top. Over them, before they come back.
+    pub fn lift(&mut self, over: bool) -> io::Result<()> {
+        if self.layer.version() < 2 {
+            return Ok(()); // no `set_layer`: it stays over everything
+        }
+        self.settle()?;
+        self.layer.set_layer(if over {
+            layer_shell::Layer::Overlay
+        } else {
+            layer_shell::Layer::Bottom
+        });
+        self.settle()
     }
 
     /// Waits until what was asked of the compositor so far is on screen.
@@ -447,6 +534,24 @@ fn place(rect: [f64; 4], center: (f64, f64), scale: f64) -> ([i32; 4], [f64; 4])
     )
 }
 
+/// `dest` and its `source` cut to the `screen`: a compositor may squeeze a
+/// subsurface that reaches past its parent. None when nothing is left.
+fn clip(dest: [i32; 4], source: [f64; 4], screen: (i32, i32)) -> Option<([i32; 4], [f64; 4])> {
+    let [x, y, w, h] = dest;
+    let [mut sx, mut sy, mut sw, mut sh] = source;
+    let (x0, y0) = (x.max(0), y.max(0));
+    let (x1, y1) = ((x + w).min(screen.0), (y + h).min(screen.1));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (kx, ky) = (sw / f64::from(w), sh / f64::from(h));
+    sx += f64::from(x0 - x) * kx;
+    sy += f64::from(y0 - y) * ky;
+    sw = f64::from(x1 - x0) * kx;
+    sh = f64::from(y1 - y0) * ky;
+    Some(([x0, y0, x1 - x0, y1 - y0], [sx, sy, sw, sh]))
+}
+
 /// `source`, in window pixels, in the padded buffer of the window at `size`.
 fn to_buffer(source: [f64; 4], window: (f64, f64), size: (i32, i32)) -> [f64; 4] {
     let (bw, bh) = (f64::from(size.0), f64::from(size.1));
@@ -457,16 +562,102 @@ fn to_buffer(source: [f64; 4], window: (f64, f64), size: (i32, i32)) -> [f64; 4]
     [x, y, (source[2] * kx).min(w), (source[3] * ky).min(h)]
 }
 
-/// `pixels` of a `w`×`h` image inside a clear margin, made opaque if the
-/// window sent no alpha.
-fn pad(pixels: &[u8], w: i32, h: i32, opaque: bool) -> Vec<u8> {
+/// Rounds the corners of the `w`×`h` premultiplied `pixels` and draws
+/// `color` along their edge, inside it: the snapshot keeps the window's size.
+fn decorate(pixels: &mut [u8], w: i32, h: i32, d: &Decoration, color: [u8; 4]) {
+    let (hw, hh) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+    let r = d.rounding.min(hw).min(hh).max(0.0);
+    let b = if color[3] == 0 { 0.0 } else { d.border };
+    if r == 0.0 && b == 0.0 {
+        return;
+    }
+    // only the pixels this close to an edge change
+    let reach = r.max(b) + 1.0;
+    for y in 0..h {
+        let qy = (f64::from(y) + 0.5 - hh).abs() - hh;
+        for x in 0..w {
+            let qx = (f64::from(x) + 0.5 - hw).abs() - hw;
+            if qx < -reach && qy < -reach {
+                continue;
+            }
+            let dist = outline(qx, qy, r, d.power);
+            let outer = (0.5 - dist).clamp(0.0, 1.0);
+            let inner = (0.5 - dist - b).clamp(0.0, 1.0);
+            let at = ((y * w + x) * 4) as usize;
+            for c in 0..4 {
+                let v = f64::from(pixels[at + c]) * inner + f64::from(color[c]) * (outer - inner);
+                pixels[at + c] = v.round().min(255.0) as u8;
+            }
+        }
+    }
+}
+
+/// The signed distance to a rounded outline of corner radius `r`, negative
+/// inside: `qx`, `qy` are a point's distances to the nearest sides,
+/// negative inside too. A corner of `power` 2 is a circle.
+fn outline(qx: f64, qy: f64, r: f64, power: f64) -> f64 {
+    let (cx, cy) = (qx + r, qy + r);
+    let (x, y) = (cx.max(0.0), cy.max(0.0));
+    let norm = if power == 2.0 || power <= 0.0 {
+        x.hypot(y)
+    } else {
+        (x.powf(power) + y.powf(power)).powf(1.0 / power)
+    };
+    norm + cx.max(cy).min(0.0) - r
+}
+
+/// The shadow of a `w`×`h` window with corners like `rounding` and `power`,
+/// premultiplied `color` fading out over `s.range` around it, like
+/// Hyprland's: clear under the window. Returns the image and its size, the
+/// window's grown by the range rounded up on each side.
+fn shadow(
+    w: i32,
+    h: i32,
+    rounding: f64,
+    power: f64,
+    s: &Shadow,
+    color: [u8; 4],
+) -> (Vec<u8>, i32, i32) {
+    let range = s.range.ceil() as i32;
+    let (sw, sh) = (w + 2 * range, h + 2 * range);
+    let mut pixels = vec![0; (sw * sh * 4) as usize];
+    let (hw, hh) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+    let r = rounding.min(hw).min(hh).max(0.0);
+    let (cx, cy) = (f64::from(sw) / 2.0, f64::from(sh) / 2.0);
+    for y in 0..sh {
+        let qy = (f64::from(y) + 0.5 - cy).abs() - hh;
+        for x in 0..sw {
+            let qx = (f64::from(x) + 0.5 - cx).abs() - hw;
+            if qx < -r - 1.0 && qy < -r - 1.0 {
+                continue; // under the window
+            }
+            let dist = outline(qx, qy, r, power);
+            let fade = if s.range > 0.0 {
+                (1.0 - dist / s.range)
+                    .clamp(0.0, 1.0)
+                    .powf(s.power.max(1.0))
+            } else {
+                0.0
+            };
+            let alpha = fade * (dist + 0.5).clamp(0.0, 1.0); // cut out smoothly
+            let at = ((y * sw + x) * 4) as usize;
+            for c in 0..4 {
+                pixels[at + c] = (f64::from(color[c]) * alpha).round() as u8;
+            }
+        }
+    }
+    (pixels, sw, sh)
+}
+
+/// `pixels` of a `w`×`h` image inside a clear margin.
+fn pad(pixels: &[u8], w: i32, h: i32) -> Vec<u8> {
     let (line, side) = (w as usize * 4, MARGIN as usize * 4);
     let row = line + 2 * side;
     let mut out = vec![0; row * MARGIN as usize]; // the rows above
     for src in pixels.chunks(line).take(h as usize) {
         out.resize(out.len() + side, 0);
         for p in src.chunks(4) {
-            out.extend([p[0], p[1], p[2], if opaque { 255 } else { p[3] }]);
+            out.extend_from_slice(p);
         }
         out.resize(out.len() + side, 0);
     }
@@ -661,6 +852,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clip_cuts_to_the_screen() {
+        let screen = (100, 50);
+        let inside = ([10, 10, 20, 20], [0.0, 0.0, 40.0, 40.0]);
+        assert_eq!(clip(inside.0, inside.1, screen), Some(inside));
+        // half past the right edge: the left half of the window shows
+        assert_eq!(
+            clip([90, 10, 20, 20], [0.0, 0.0, 40.0, 40.0], screen),
+            Some(([90, 10, 10, 20], [0.0, 0.0, 20.0, 40.0]))
+        );
+        // past the top-left corner: the bottom-right part
+        assert_eq!(
+            clip([-5, -10, 20, 20], [-1.0, -1.0, 40.0, 40.0], screen),
+            Some(([0, 0, 15, 10], [9.0, 19.0, 30.0, 20.0]))
+        );
+        assert_eq!(clip([100, 0, 20, 20], [0.0; 4], screen), None);
+    }
+
+    #[test]
+    fn decorate_rounds_the_corners_and_borders_the_edge() {
+        let (w, h) = (40, 30);
+        let mut pixels = vec![200; (w * h * 4) as usize];
+        let d = Decoration {
+            rounding: 10.0,
+            power: 2.0,
+            border: 1.0,
+            active: [10, 20, 30, 255],
+            inactive: [0; 4],
+            shadow: None,
+        };
+        decorate(&mut pixels, w, h, &d, d.active);
+        let px = |x: i32, y: i32| &pixels[((y * w + x) * 4) as usize..][..4];
+        assert_eq!(px(0, 0), [0, 0, 0, 0], "outside the corner");
+        assert_eq!(px(20, 0), [10, 20, 30, 255], "the border");
+        assert_eq!(px(20, 15), [200, 200, 200, 200], "the middle");
+        let mut plain = vec![200; (w * h * 4) as usize];
+        decorate(&mut plain, w, h, &Decoration::default(), [0; 4]);
+        assert!(plain.iter().all(|&v| v == 200), "nothing to draw");
+    }
+
+    #[test]
+    fn shadow_fades_out_around_the_window_and_leaves_it_clear() {
+        let s = Shadow {
+            range: 10.0,
+            power: 2.0,
+            active: [0, 0, 0, 200],
+            ..Shadow::default()
+        };
+        let (pixels, sw, sh) = shadow(40, 30, 0.0, 2.0, &s, s.active);
+        assert_eq!((sw, sh), (60, 50));
+        let alpha = |x: i32, y: i32| pixels[((y * sw + x) * 4 + 3) as usize];
+        assert_eq!(alpha(30, 25), 0, "under the window");
+        assert!(alpha(0, 25) <= 1, "faded out at the range");
+        assert!(alpha(9, 25) > alpha(5, 25), "darker near the window");
+        assert!(alpha(9, 25) <= 200);
+    }
+
+    #[test]
     fn half_averages_each_square_of_four() {
         #[rustfmt::skip]
         let pixels = [
@@ -702,16 +950,12 @@ mod tests {
     }
 
     #[test]
-    fn pad_surrounds_with_clear_pixels_and_makes_opaque() {
-        let padded = pad(&[1, 2, 3, 0], 1, 1, true);
+    fn pad_surrounds_with_clear_pixels() {
+        let padded = pad(&[1, 2, 3, 7], 1, 1);
         let side = 1 + 2 * MARGIN as usize;
         assert_eq!(padded.len(), side * side * 4);
         let at = |x: usize, y: usize| &padded[(y * side + x) * 4..][..4];
-        assert_eq!(at(MARGIN as usize, MARGIN as usize), [1, 2, 3, 255]);
+        assert_eq!(at(MARGIN as usize, MARGIN as usize), [1, 2, 3, 7]);
         assert_eq!(at(0, 0), [0, 0, 0, 0]);
-        assert_eq!(
-            pad(&[1, 2, 3, 7], 1, 1, false)[(side + 1) * 4 * MARGIN as usize + 3],
-            7
-        );
     }
 }

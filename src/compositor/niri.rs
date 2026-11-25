@@ -15,9 +15,6 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// The workspace the floating windows wait on while the zoomed-out view shows.
-const STASH: &str = "infinite-desktop";
-
 pub struct Conn {
     socket: BufReader<UnixStream>,
     events: Option<BufReader<UnixStream>>, // on a `watch` connection
@@ -41,14 +38,6 @@ struct Layout {
     window_size: (i32, i32),
     tile_pos_in_workspace_view: Option<(f64, f64)>,
     window_offset_in_tile: (f64, f64),
-}
-
-#[derive(Deserialize)]
-struct Workspace {
-    id: u64,
-    name: Option<String>,
-    output: Option<String>,
-    is_focused: bool,
 }
 
 impl Conn {
@@ -209,25 +198,11 @@ impl Compositor for Conn {
         for a in actions {
             let requests = match a {
                 Action::Columns => Vec::new(), // niri always tiles in scrolling columns
-                Action::ShowDesktop => {
-                    let workspaces: Vec<Workspace> =
-                        serde_json::from_value(self.get("Workspaces")?)?;
-                    show_desktop(&self.windows()?, &workspaces)?
-                }
                 _ => vec![action(a, &self.offsets, width)?],
             };
             for request in requests {
                 self.request(request)?;
             }
-        }
-        Ok(())
-    }
-
-    /// Those on the stash: `ShowDesktop` alone would hide the others instead.
-    fn show_hidden(&mut self) -> io::Result<()> {
-        let workspaces: Vec<Workspace> = serde_json::from_value(self.get("Workspaces")?)?;
-        for request in bring_back(&self.windows()?, &workspaces)? {
-            self.request(request)?;
         }
         Ok(())
     }
@@ -310,7 +285,7 @@ fn id(window: &str) -> io::Result<u64> {
     window.parse().map_err(io::Error::other)
 }
 
-/// The request for one action, but `Columns` and `ShowDesktop`; `width` is
+/// The request for one action, but `Columns`; `width` is
 /// the tiling width. A `ResizeBy` changes one side only, as `logic::resize`
 /// gives it.
 fn action(action: &Action, offsets: &Offsets, width: i32) -> io::Result<Value> {
@@ -348,69 +323,9 @@ fn action(action: &Action, offsets: &Offsets, width: i32) -> io::Result<Value> {
         Action::ConsumeLeft => json!({"ConsumeOrExpelWindowLeft": {"id": null}}),
         Action::SetWidth { fraction } => json!({"SetColumnWidth": {"change": {
             "SetFixed": (fraction * f64::from(width)).round() as i32}}}),
-        Action::Columns | Action::ShowDesktop => unreachable!("`send` handles {action:?}"),
+        Action::Columns => unreachable!("`send` handles {action:?}"),
     };
     Ok(json!({ "Action": request }))
-}
-
-/// Hides the floating windows of the focused workspace on the stash, or
-/// brings back those on it. The stash is the empty workspace niri keeps on
-/// the screen, named while it holds them: nothing to remember, and a stash
-/// left by a killed daemon is found by its name.
-fn show_desktop(windows: &[Window], workspaces: &[Workspace]) -> io::Result<Vec<Value>> {
-    let mut requests = bring_back(windows, workspaces)?;
-    if !requests.is_empty() {
-        return Ok(requests);
-    }
-    let active = focused(workspaces)?;
-    for window in on(windows, active.id).filter(|w| w.floating) {
-        requests.push(moved_to(window, json!({ "Name": STASH }))?);
-    }
-    let stash = workspaces.iter().any(|w| w.name.as_deref() == Some(STASH));
-    if !stash && !requests.is_empty() {
-        let empty = workspaces
-            .iter()
-            .filter(|w| w.id != active.id && w.output == active.output && w.name.is_none())
-            .find(|w| on(windows, w.id).next().is_none())
-            .ok_or_else(|| io::Error::other("no empty workspace"))?;
-        let name =
-            json!({"Action": {"SetWorkspaceName": {"name": STASH, "workspace": {"Id": empty.id}}}});
-        requests.insert(0, name);
-    }
-    Ok(requests)
-}
-
-/// The windows on the stash back to the focused workspace, and the stash
-/// unnamed; nothing when there are none.
-fn bring_back(windows: &[Window], workspaces: &[Workspace]) -> io::Result<Vec<Value>> {
-    let active = focused(workspaces)?;
-    let Some(stash) = workspaces.iter().find(|w| w.name.as_deref() == Some(STASH)) else {
-        return Ok(Vec::new());
-    };
-    let mut requests = on(windows, stash.id)
-        .map(|w| moved_to(w, json!({"Id": active.id})))
-        .collect::<io::Result<Vec<_>>>()?;
-    if !requests.is_empty() {
-        requests.push(json!({"Action": {"UnsetWorkspaceName": {"reference": {"Name": STASH}}}}));
-    }
-    Ok(requests)
-}
-
-fn focused(workspaces: &[Workspace]) -> io::Result<&Workspace> {
-    workspaces
-        .iter()
-        .find(|w| w.is_focused)
-        .ok_or_else(|| io::Error::other("no focused workspace"))
-}
-
-fn on(windows: &[Window], workspace: u64) -> impl Iterator<Item = &Window> {
-    let workspace = workspace.to_string();
-    windows.iter().filter(move |w| w.workspace == workspace)
-}
-
-fn moved_to(window: &Window, reference: Value) -> io::Result<Value> {
-    Ok(json!({"Action": {"MoveWindowToWorkspace": {
-        "window_id": id(&window.id)?, "reference": reference, "focus": false}}}))
 }
 
 /// The file the daemon turns niri's animations off in, included at the end
@@ -596,102 +511,6 @@ mod tests {
             );
         }
         assert!(action(&Action::Focus { window: "x".into() }, &offsets, 0).is_err());
-    }
-
-    fn workspace(id: u64, name: Option<&str>, output: &str, focused: bool) -> Workspace {
-        Workspace {
-            id,
-            name: name.map(String::from),
-            output: Some(output.into()),
-            is_focused: focused,
-        }
-    }
-
-    fn on(id: &str, workspace: &str, floating: bool) -> Window {
-        Window {
-            id: id.into(),
-            workspace: workspace.into(),
-            floating,
-            ..Window::default()
-        }
-    }
-
-    fn moved(id: u64, to: Value) -> Value {
-        json!({"Action": {"MoveWindowToWorkspace": {"window_id": id, "reference": to, "focus": false}}})
-    }
-
-    #[test]
-    fn show_desktop_hides_into_the_empty_workspace() {
-        let workspaces = [
-            workspace(1, None, "DP-1", true),
-            workspace(9, None, "DP-2", false),
-            workspace(2, None, "DP-1", false),
-        ];
-        let windows = [on("4", "1", true), on("5", "1", false), on("6", "1", true)];
-        assert_eq!(
-            show_desktop(&windows, &workspaces).unwrap(),
-            [
-                json!({"Action": {"SetWorkspaceName": {"name": "infinite-desktop", "workspace": {"Id": 2}}}}),
-                moved(4, json!({"Name": "infinite-desktop"})),
-                moved(6, json!({"Name": "infinite-desktop"})),
-            ]
-        );
-        // nothing floats: no workspace is named
-        assert_eq!(
-            show_desktop(&windows[1..2], &workspaces).unwrap(),
-            Vec::<Value>::new()
-        );
-    }
-
-    #[test]
-    fn show_desktop_brings_them_back() {
-        let workspaces = [
-            workspace(1, None, "DP-1", true),
-            workspace(2, Some("infinite-desktop"), "DP-1", false),
-        ];
-        let windows = [on("4", "2", true), on("5", "1", true), on("6", "2", true)];
-        assert_eq!(
-            show_desktop(&windows, &workspaces).unwrap(),
-            [
-                moved(4, json!({"Id": 1})),
-                moved(6, json!({"Id": 1})),
-                json!({"Action": {"UnsetWorkspaceName": {"reference": {"Name": "infinite-desktop"}}}}),
-            ]
-        );
-    }
-
-    #[test]
-    fn bring_back_only_empties_a_stash() {
-        let workspaces = [
-            workspace(1, None, "DP-1", true),
-            workspace(2, Some("infinite-desktop"), "DP-1", false),
-        ];
-        let windows = [on("4", "2", true), on("5", "1", true)];
-        assert_eq!(
-            bring_back(&windows, &workspaces).unwrap(),
-            [
-                moved(4, json!({"Id": 1})),
-                json!({"Action": {"UnsetWorkspaceName": {"reference": {"Name": "infinite-desktop"}}}}),
-            ]
-        );
-        // an empty stash, or none: the floating windows stay
-        let none = Vec::<Value>::new();
-        assert_eq!(bring_back(&windows[1..], &workspaces).unwrap(), none);
-        assert_eq!(bring_back(&windows, &workspaces[..1]).unwrap(), none);
-    }
-
-    #[test]
-    fn show_desktop_finds_a_stash_left_behind() {
-        let workspaces = [
-            workspace(3, Some("infinite-desktop"), "DP-1", false),
-            workspace(1, None, "DP-1", true),
-            workspace(2, None, "DP-1", false),
-        ];
-        let windows = [on("4", "1", true)];
-        assert_eq!(
-            show_desktop(&windows, &workspaces).unwrap(),
-            [moved(4, json!({"Name": "infinite-desktop"}))]
-        );
     }
 
     #[test]
