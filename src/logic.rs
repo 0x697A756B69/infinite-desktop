@@ -660,6 +660,15 @@ impl Camera {
         (moved.0 as i32, moved.1 as i32)
     }
 
+    /// A move the canvas could not make yet: the camera catches it up
+    /// smoothly instead, as when it trails the mouse.
+    pub fn defer(&mut self, dx: i32, dy: i32) {
+        for (i, d) in [dx, dy].into_iter().enumerate() {
+            self.pos[i] -= f64::from(d);
+            self.sent[i] -= f64::from(d);
+        }
+    }
+
     /// Still gliding or catching up after release.
     pub fn moving(&self) -> bool {
         self.vel != [0.0; 2] || self.pos != self.target
@@ -947,6 +956,21 @@ mod tests {
         assert!(total.0 > mouse + 100, "glides on past the mouse: {total:?}");
         assert_eq!(total.1, 0);
         assert!(!cam.moving());
+    }
+
+    #[test]
+    fn camera_catches_up_a_deferred_move_smoothly() {
+        let mut cam = Camera::default();
+        for _ in 0..6 {
+            let (dx, dy) = cam.step(Some([50.0, 20.0]), DT);
+            cam.defer(dx, dy); // held back: nothing moved
+        }
+        let first = cam.step(Some([0.0; 2]), DT);
+        assert!(
+            first.0 > 0 && first.0 < 150,
+            "eases back rather than jumping 300 px: {first:?}"
+        );
+        assert_eq!(settle(&mut cam, true, first), (300, 120));
     }
 
     #[test]

@@ -195,9 +195,6 @@ fn gesture(
     let mut camera = logic::Camera::default();
     let mut zoom: Option<Zoom> = None;
     let (mut ahead, mut tried) = (None::<Ahead>, false); // one try per zoom
-                                                         // the pan held back while the windows are captured: it would take those
-                                                         // away from the screen off its corner
-    let mut held = (0, 0);
     let mut target = 1.0; // the scale the zoom heads for
     let mut still = false; // the compositor's move animation turned off
     let frame = c.frame()?;
@@ -252,13 +249,12 @@ fn gesture(
             // the motion of the frame where the keys went up still counts
             let input = (mods.pan() || pan != [0.0; 2]).then_some(pan);
             let (mut dx, mut dy) = camera.step(input, dt.as_secs_f64());
-            if ahead.as_mut().is_some_and(Ahead::capturing) {
-                held = (held.0 + dx, held.1 + dy);
+            let capturing = ahead.as_mut().is_some_and(Ahead::capturing);
+            if capturing {
+                // the windows are off screen for the capture: the camera
+                // keeps this move and catches up afterwards
+                camera.defer(dx, dy);
                 (dx, dy) = (0, 0);
-            } else {
-                dx += held.0;
-                dy += held.1;
-                held = (0, 0);
             }
             // zoomed out only while the keys are held
             target = if mods.pan() {
@@ -270,7 +266,8 @@ fn gesture(
                 ahead = logged(Ahead::start(c))?;
                 tried = true;
             }
-            if zoom.is_none() && target < 1.0 {
+            // waiting for the capture would freeze the screen, then jump
+            if zoom.is_none() && target < 1.0 && !capturing {
                 // the compositor would fade the view in while the windows hide under it
                 c.animate(Animation::Layers, false)?;
                 match Zoom::open(c, ahead.take()) {
@@ -320,10 +317,6 @@ fn gesture(
     }
     if let Some(mut ahead) = ahead {
         ahead.wait(); // the windows away for the capture come back first
-    }
-    if held != (0, 0) {
-        let moves = shift(c, None, held.0, held.1)?;
-        logged(c.send(&moves))?;
     }
     if still {
         c.animate(Animation::Moves, true)?;
