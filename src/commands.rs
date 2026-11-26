@@ -12,7 +12,8 @@ pub fn with_dir(cmd: &str, dir: Dir, step: i32) -> io::Result<()> {
     let mut conn = compositor::open()?;
     let focused = conn.focused_window()?;
     if cmd == "resize" {
-        let action = focused.and_then(|w| logic::resize(&w, dir, step));
+        let screen = conn.screen()?;
+        let action = focused.and_then(|w| logic::resize(&w, screen, dir, step));
         return conn.send(Vec::from_iter(action).as_slice());
     }
     let workspace = conn.active_workspace()?;

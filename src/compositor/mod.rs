@@ -68,6 +68,7 @@ pub struct Shadow {
     pub offset: (f64, f64),
     pub active: [u8; 4], // premultiplied, like the border colors
     pub inactive: [u8; 4],
+    pub linear: bool, // premultiplied in linear light by the compositor, then sRGB again
 }
 
 /// Animations that would lag behind the daemon.

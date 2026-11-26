@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -194,6 +194,10 @@ fn gesture(
     let mut dragged = None;
     let mut camera = logic::Camera::default();
     let mut zoom: Option<Zoom> = None;
+    let (mut ahead, mut tried) = (None::<Ahead>, false); // one try per zoom
+                                                         // the pan held back while the windows are captured: it would take those
+                                                         // away from the screen off its corner
+    let mut held = (0, 0);
     let mut target = 1.0; // the scale the zoom heads for
     let mut still = false; // the compositor's move animation turned off
     let frame = c.frame()?;
@@ -247,17 +251,29 @@ fn gesture(
             }
             // the motion of the frame where the keys went up still counts
             let input = (mods.pan() || pan != [0.0; 2]).then_some(pan);
-            let (dx, dy) = camera.step(input, dt.as_secs_f64());
+            let (mut dx, mut dy) = camera.step(input, dt.as_secs_f64());
+            if ahead.as_mut().is_some_and(Ahead::capturing) {
+                held = (held.0 + dx, held.1 + dy);
+                (dx, dy) = (0, 0);
+            } else {
+                dx += held.0;
+                dy += held.1;
+                held = (0, 0);
+            }
             // zoomed out only while the keys are held
             target = if mods.pan() {
                 logic::zoom(target, wheel)
             } else {
                 1.0
             };
+            if zoom.is_none() && !tried && mods.pan() {
+                ahead = logged(Ahead::start(c))?;
+                tried = true;
+            }
             if zoom.is_none() && target < 1.0 {
                 // the compositor would fade the view in while the windows hide under it
                 c.animate(Animation::Layers, false)?;
-                match Zoom::open(c) {
+                match Zoom::open(c, ahead.take()) {
                     Ok(opened) => zoom = Some(opened),
                     Err(e) => {
                         eprintln!("infinite-desktop: zoom: {e}");
@@ -271,7 +287,7 @@ fn gesture(
                 None => shift(c, None, dx, dy)?,
                 // the hidden windows wait: they move once, when the view goes
                 Some(z) => {
-                    z.scale = logic::ease(z.scale, target, dt.as_secs_f64());
+                    (z.scale, z.speed) = logic::ease(z.scale, target, z.speed, dt.as_secs_f64());
                     z.overlay.frame(z.scale, dx, dy)?;
                     z.moved = (z.moved.0 + dx, z.moved.1 + dy);
                     if z.scale == 1.0 {
@@ -302,6 +318,13 @@ fn gesture(
         (pan, raw, wheel) = ([0.0; 2], [0; 2], 0);
         logged(c.send(&actions))?;
     }
+    if let Some(mut ahead) = ahead {
+        ahead.wait(); // the windows away for the capture come back first
+    }
+    if held != (0, 0) {
+        let moves = shift(c, None, held.0, held.1)?;
+        logged(c.send(&moves))?;
+    }
     if still {
         c.animate(Animation::Moves, true)?;
     }
@@ -314,84 +337,184 @@ fn gesture(
 struct Zoom {
     overlay: Overlay,
     scale: f64,
+    speed: f64,              // of the scale, in octaves per second
     hidden: Vec<String>,     // the real windows: they come back when it goes
     moved: (i32, i32),       // by the pan meanwhile
     focused: Option<String>, // given back at the end
 }
 
-impl Zoom {
-    fn open(c: &mut dyn Compositor) -> io::Result<Zoom> {
-        let workspace = c.active_workspace()?;
-        // the compositor may answer an error when nothing has the focus: no
-        // window on top then; a broken connection fails the next request anyway
-        let focused = c.focused_window().unwrap_or(None).map(|w| w.id);
-        let mut windows = c.windows()?;
-        windows.retain(|w| w.floating && !w.fullscreen && w.workspace == workspace);
-        windows.sort_by_key(|w| Some(&w.id) == focused.as_ref());
-        let on_top = windows
-            .last()
-            .is_some_and(|w| Some(&w.id) == focused.as_ref());
+/// The floating windows of the active workspace, the focused one last, the
+/// focused window, and whether it is among them.
+fn scene(c: &mut dyn Compositor) -> io::Result<(Vec<Window>, Option<String>, bool)> {
+    let workspace = c.active_workspace()?;
+    // the compositor may answer an error when nothing has the focus: no
+    // window on top then; a broken connection fails the next request anyway
+    let focused = c.focused_window().unwrap_or(None).map(|w| w.id);
+    let mut windows = c.windows()?;
+    windows.retain(|w| w.floating && !w.fullscreen && w.workspace == workspace);
+    windows.sort_by_key(|w| Some(&w.id) == focused.as_ref());
+    let on_top = windows
+        .last()
+        .is_some_and(|w| Some(&w.id) == focused.as_ref());
+    Ok((windows, focused, on_top))
+}
+
+/// The zoomed-out view made ahead, from the moment the keys go down, on a
+/// thread of its own: the wheel then only shows it.
+struct Ahead {
+    windows: Vec<Window>, // as they were captured
+    focused: Option<String>,
+    made: Receiver<io::Result<Overlay>>,
+    done: Option<io::Result<Overlay>>, // once received
+}
+
+impl Ahead {
+    fn start(c: &mut dyn Compositor) -> io::Result<Ahead> {
+        let (windows, focused, on_top) = scene(c)?;
         let screen = c.screen()?;
-        let mut overlay = Overlay::open(screen)?;
-        // a compositor that only captures windows on screen: bring the others
-        // in for a moment, under a still of the screen
-        let offscreen = !c.captures_offscreen();
-        let away: Vec<&Window> = windows
-            .iter()
-            .filter(|w| offscreen && !logic::on_screen(w, screen))
-            .collect();
-        let (cx, cy) = screen.center();
-        let moves = |to_middle: bool| -> Vec<Action> {
-            away.iter()
-                .map(|w| Action::MoveTo {
-                    window: w.id.clone(),
-                    x: if to_middle { cx - w.w / 2 } else { w.x },
-                    y: if to_middle { cy - w.h / 2 } else { w.y },
-                })
-                .collect()
-        };
-        if !away.is_empty() {
-            overlay.freeze()?;
-        }
         let opacity = windows
             .iter()
             .map(|w| c.opacity(w))
             .collect::<io::Result<Vec<_>>>()?;
         let decoration = c.decoration()?;
-        let captured = c
-            .send(&moves(true))
-            .and_then(|()| overlay.capture(&windows, &decoration, &opacity, on_top));
-        c.send(&moves(false))?; // back, even when that failed half way
-        captured?;
+        // a compositor that only copies windows on its screen: the others
+        // overlap its top right pixel meanwhile, moved by as much and back,
+        // whatever the pan does to them in between
+        let away: Vec<(String, i32, i32)> = windows
+            .iter()
+            .filter(|w| !c.captures_offscreen() && !logic::on_screen(w, screen))
+            .map(|w| {
+                let dx = screen.x + screen.w - 1 - w.x;
+                (w.id.clone(), dx, screen.y - w.y)
+            })
+            .collect();
+        let moves = |sign: i32| -> Vec<Action> {
+            away.iter()
+                .map(|(id, dx, dy)| Action::MoveBy {
+                    window: id.clone(),
+                    dx: sign * dx,
+                    dy: sign * dy,
+                })
+                .collect()
+        };
+        let back = moves(-1);
+        if let Err(e) = c.send(&moves(1)) {
+            let _ = c.send(&back); // those moved before the failure
+            return Err(e);
+        }
+        let (tx, made) = mpsc::channel();
+        let captured = windows.clone();
+        thread::spawn(move || {
+            let overlay = Overlay::open(screen).and_then(|mut overlay| {
+                overlay.capture(&captured, &decoration, &opacity, on_top)?;
+                Ok(overlay)
+            });
+            // back, even when that failed half way
+            let back = compositor::open().and_then(|mut c| c.send(&back));
+            let _ = tx.send(back.and(overlay)); // none when the gesture is over
+        });
+        Ok(Ahead {
+            windows,
+            focused,
+            made,
+            done: None,
+        })
+    }
+
+    /// Still capturing: the windows off screen are away.
+    fn capturing(&mut self) -> bool {
+        match self.made.try_recv() {
+            Ok(made) => self.done = Some(made),
+            Err(TryRecvError::Disconnected) if self.done.is_none() => {
+                self.done = Some(Err(io::Error::other("the capture stopped")));
+            }
+            Err(_) => {}
+        }
+        self.done.is_none()
+    }
+
+    /// Waits till the capture is over.
+    fn wait(&mut self) {
+        if self.done.is_none() {
+            let made = self.made.recv().map_err(io::Error::other);
+            self.done = Some(made.and_then(|m| m));
+        }
+    }
+
+    /// The view once made, with the windows and the focus, if the windows
+    /// are still those captured, only moved together by the pan meanwhile.
+    #[allow(clippy::type_complexity)]
+    fn ready(
+        mut self,
+        c: &mut dyn Compositor,
+    ) -> io::Result<Option<(Overlay, Vec<Window>, Option<String>)>> {
+        self.wait();
+        let made = self
+            .done
+            .take()
+            .unwrap_or_else(|| Err(io::Error::other("no capture")));
+        // read once the windows away for the capture are back
+        let (windows, focused, _) = scene(c)?;
+        let mut overlay = match made {
+            Ok(overlay) => overlay,
+            Err(e) => {
+                eprintln!("infinite-desktop: zoom: {e}");
+                return Ok(None);
+            }
+        };
+        let (first, now) = (self.windows.first(), windows.first());
+        let (dx, dy) = first
+            .zip(now)
+            .map_or((0, 0), |(a, b)| (b.x - a.x, b.y - a.y));
+        let same =
+            self.focused == focused
+                && self.windows.len() == windows.len()
+                && self.windows.iter().zip(&windows).all(|(a, b)| {
+                    (&a.id, a.w, a.h, a.x + dx, a.y + dy) == (&b.id, b.w, b.h, b.x, b.y)
+                });
+        Ok(same.then(|| {
+            overlay.shift(dx, dy);
+            (overlay, windows, focused)
+        }))
+    }
+}
+
+impl Zoom {
+    /// The view of `ahead` when still right, else one made now.
+    fn open(c: &mut dyn Compositor, ahead: Option<Ahead>) -> io::Result<Zoom> {
+        let made = match ahead {
+            Some(ahead) => ahead.ready(c)?,
+            None => None,
+        };
+        let (overlay, windows, focused) = match made {
+            Some(made) => made,
+            None => Ahead::start(c)?
+                .ready(c)?
+                .ok_or_else(|| io::Error::other("the windows changed while captured"))?,
+        };
         let mut zoom = Zoom {
             overlay,
             scale: 1.0,
+            speed: 0.0,
             hidden: Vec::new(),
             moved: (0, 0),
             focused,
         };
-        zoom.overlay.show()?;
         // before the move: a half hide is undone too
         zoom.hidden = windows.into_iter().map(|w| w.id).collect();
         // a daemon killed meanwhile leaves them for the next one
         fs::write(runtime_path(HIDDEN_FILE)?, zoom.hidden.join("\n"))?;
-        c.send(&hide(&zoom.hidden, HIDE))?;
-        zoom.overlay.lift(false)?;
+        // back to back, for one frame: shown twice, translucent windows flicker
+        zoom.overlay.show()?;
+        c.send(&hide(&zoom.hidden))?;
         Ok(zoom)
     }
 
-    /// Brings the real windows back, where the pan took the view meanwhile,
-    /// with the focus; the view goes once they are on screen under it.
+    /// Brings the real windows back over the view, where the pan took it
+    /// meanwhile, with the focus; the view goes right after.
     fn close(mut self, c: &mut dyn Compositor) -> io::Result<()> {
-        if !self.hidden.is_empty() {
-            logged(self.overlay.lift(true))?;
-            let hidden = std::mem::take(&mut self.hidden); // tried once
-            logged(unhide(c, &hidden))?;
-        }
-        let (dx, dy) = self.moved;
-        let mut actions = shift(c, None, dx, dy)?;
-        actions.extend(self.focused.take().map(|window| Action::Focus { window }));
-        logged(c.send(&actions))?;
+        let hidden = std::mem::take(&mut self.hidden); // tried once
+        logged(unhide(c, &hidden, self.moved, self.focused.take()))?;
         Ok(())
     }
 }
@@ -399,39 +522,58 @@ impl Zoom {
 impl Drop for Zoom {
     fn drop(&mut self) {
         if !self.hidden.is_empty() {
-            let shown = compositor::open().and_then(|mut c| unhide(&mut *c, &self.hidden));
+            let shown =
+                compositor::open().and_then(|mut c| unhide(&mut *c, &self.hidden, (0, 0), None));
             if let Err(e) = shown {
                 eprintln!("infinite-desktop: windows left hidden: {e}");
             }
         }
-        // the view goes once the real windows are back on screen under it
-        if let Err(e) = self.overlay.settle() {
-            eprintln!("infinite-desktop: zoom: {e}");
-        }
+        // the view goes right after, with its connection, in the frame the
+        // windows come back: waiting would show both, and translucent
+        // windows flicker
     }
 }
 
 /// Brings back those of `hidden` still there and still away: one closed
-/// meanwhile would fail the others.
-fn unhide(c: &mut dyn Compositor, hidden: &[String]) -> io::Result<()> {
-    let away: Vec<String> = c
+/// meanwhile would fail the others. The floating windows of the active
+/// workspace move by `pan` too, and `focus` gets the focus back, in the same
+/// frame: a window focused a frame late flickers from inactive to active.
+fn unhide(
+    c: &mut dyn Compositor,
+    hidden: &[String],
+    pan: (i32, i32),
+    focus: Option<String>,
+) -> io::Result<()> {
+    // no pan rather than windows left hidden
+    let workspace = c.active_workspace().ok();
+    let mut actions: Vec<Action> = c
         .windows()?
         .into_iter()
-        .filter(|w| w.x >= HIDE / 2 && hidden.contains(&w.id))
-        .map(|w| w.id)
+        .filter_map(|w| {
+            let away = w.x >= HIDE / 2 && hidden.contains(&w.id);
+            let panned = w.floating && !w.fullscreen && Some(&w.workspace) == workspace.as_ref();
+            let (dx, dy) = if panned { pan } else { (0, 0) };
+            let dx = dx - if away { HIDE } else { 0 };
+            ((dx, dy) != (0, 0)).then_some(Action::MoveBy {
+                window: w.id,
+                dx,
+                dy,
+            })
+        })
         .collect();
-    c.send(&hide(&away, -HIDE))?;
+    actions.extend(focus.map(|window| Action::Focus { window }));
+    c.send(&actions)?;
     let _ = fs::remove_file(runtime_path(HIDDEN_FILE)?); // none when the open failed
     Ok(())
 }
 
-/// Moves `windows` right by `dx`: away from the screen, or back.
-fn hide(windows: &[String], dx: i32) -> Vec<Action> {
+/// Moves `windows` right, away from the screen.
+fn hide(windows: &[String]) -> Vec<Action> {
     windows
         .iter()
         .map(|id| Action::MoveBy {
             window: id.clone(),
-            dx,
+            dx: HIDE,
             dy: 0,
         })
         .collect()
@@ -472,7 +614,7 @@ fn restore() {
         // those a daemon killed while zoomed out left away
         if let Ok(hidden) = runtime_path(HIDDEN_FILE).and_then(fs::read_to_string) {
             let hidden: Vec<String> = hidden.lines().map(String::from).collect();
-            let _ = unhide(&mut *c, &hidden);
+            let _ = unhide(&mut *c, &hidden, (0, 0), None);
         }
     }
 }

@@ -131,6 +131,9 @@ impl Conn {
             } else {
                 active
             },
+            // its color management premultiplies the shadow in linear light:
+            // a faint color makes a far brighter glow
+            linear: self.json("getoption render:cm_enabled")?["bool"] == Value::Bool(true),
         }))
     }
 

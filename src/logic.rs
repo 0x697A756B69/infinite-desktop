@@ -116,14 +116,18 @@ pub enum Action {
     SetWidth { fraction: f64 }, // of the focused column, of the tiling width
 }
 
-pub fn resize(active: &Window, dir: Dir, step: i32) -> Option<Action> {
+/// Grows no further than the screen: Hyprland cuts the capture of a larger
+/// window to the screen size, so its thumbnail would be partial (the Python
+/// grew without bound).
+pub fn resize(active: &Window, screen: Screen, dir: Dir, step: i32) -> Option<Action> {
     if !active.floating {
         return None;
     }
+    let grow = |size: i32, room: i32| step.min(room - size).max(0);
     let (dw, dh) = match dir {
-        Dir::Right => (step, 0),
+        Dir::Right => (grow(active.w, screen.w), 0),
         Dir::Left => (MIN_SIZE.max(active.w - step) - active.w, 0),
-        Dir::Down => (0, step),
+        Dir::Down => (0, grow(active.h, screen.h)),
         Dir::Up => (0, MIN_SIZE.max(active.h - step) - active.h),
     };
     // umbriel rejects a zero delta; the Python resized to the same size
@@ -432,14 +436,25 @@ pub fn zoom(scale: f64, notches: i32) -> f64 {
     2f64.powf(f64::from(level.clamp(-8, 0)) / 4.0)
 }
 
-/// One frame of `dt` seconds of the zoom easing from `from` to `to`.
-pub fn ease(from: f64, to: f64, dt: f64) -> f64 {
-    // in ratios, not differences: halving the scale always takes as long
-    let scale = from * (to / from).powf(1.0 - (-dt / ZOOM_EASE).exp());
-    if (to - scale).abs() < 0.001 {
-        to
+/// One frame of `dt` seconds of the zoom heading from `from` to `to` at
+/// `speed`, in octaves of the scale per second: a critically damped spring,
+/// so it sets off and lands without a jolt, and a new target mid-way keeps
+/// the motion going. Returns the new scale and speed.
+pub fn ease(from: f64, to: f64, speed: f64, dt: f64) -> (f64, f64) {
+    // in octaves, not differences: halving the scale always takes as long.
+    // A critical spring of rate w is halfway at w·t = 1.678, the root of
+    // (1 + u)·e^-u = 1/2: there when a plain exponential of `ZOOM_EASE` was
+    let w = 1.678 / (ZOOM_EASE * std::f64::consts::LN_2);
+    let x = from.log2() - to.log2();
+    let pull = (speed + w * x) * dt;
+    let fade = (-w * dt).exp();
+    let scale = to * ((x + pull) * fade).exp2();
+    let speed = (speed - w * pull) * fade;
+    // under half a pixel of a wide screen: a later snap shows on the text
+    if (to - scale).abs() < 0.0002 && speed.abs() < 0.002 {
+        (to, 0.0)
     } else {
-        scale
+        (scale, speed)
     }
 }
 
@@ -697,10 +712,48 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
+    const BIG: Screen = Screen {
+        x: 0,
+        y: 0,
+        w: 10_000,
+        h: 10_000,
+    };
+
+    #[test]
+    fn resize_stops_at_the_screen_size() {
+        let w: Window = serde_json::from_str(r#"{"id":"a","x":0,"y":0,"w":1880,"h":1000,"floating":true,"workspace":"1","app_id":"","title":""}"#).unwrap();
+        let screen = Screen {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        assert_eq!(
+            resize(&w, screen, Dir::Right, 100),
+            Some(Action::ResizeBy { dw: 40, dh: 0 })
+        );
+        assert_eq!(
+            resize(&w, screen, Dir::Down, 100),
+            Some(Action::ResizeBy { dw: 0, dh: 80 })
+        );
+        let full = Window {
+            w: 1920,
+            h: 1080,
+            ..w
+        };
+        assert_eq!(resize(&full, screen, Dir::Right, 100), None);
+        assert_eq!(resize(&full, screen, Dir::Down, 100), None);
+    }
+
     #[test]
     fn resize_matches_python() {
         for c in cases("resize") {
-            let got = Vec::from_iter(resize(c.active.as_ref().unwrap(), c.dir.unwrap(), STEP));
+            let got = Vec::from_iter(resize(
+                c.active.as_ref().unwrap(),
+                BIG,
+                c.dir.unwrap(),
+                STEP,
+            ));
             assert_eq!(got, c.expected, "{}", c.name);
         }
     }
@@ -708,15 +761,15 @@ mod tests {
     #[test]
     fn resize_at_minimum_sends_nothing() {
         let w: Window = serde_json::from_str(r#"{"id":"a","x":0,"y":0,"w":100,"h":100,"floating":true,"workspace":"1","app_id":"","title":""}"#).unwrap();
-        assert_eq!(resize(&w, Dir::Left, STEP), None);
-        assert_eq!(resize(&w, Dir::Up, STEP), None);
+        assert_eq!(resize(&w, BIG, Dir::Left, STEP), None);
+        assert_eq!(resize(&w, BIG, Dir::Up, STEP), None);
     }
 
     #[test]
     fn step_comes_from_the_caller() {
         let w: Window = serde_json::from_str(r#"{"id":"a","x":500,"y":0,"w":300,"h":300,"floating":true,"workspace":"1","app_id":"","title":""}"#).unwrap();
         assert_eq!(
-            resize(&w, Dir::Right, 50),
+            resize(&w, BIG, Dir::Right, 50),
             Some(Action::ResizeBy { dw: 50, dh: 0 })
         );
         let screen = Screen {
@@ -1261,16 +1314,24 @@ mod tests {
 
     #[test]
     fn ease_reaches_the_target_and_stays() {
-        let mut scale = 1.0;
+        let (mut scale, mut speed) = (1.0, 0.0);
+        let mut steps = Vec::new();
         for _ in 0..500 {
-            scale = ease(scale, 0.5, 0.004);
+            let before = scale;
+            (scale, speed) = ease(scale, 0.5, speed, 1.0 / 60.0);
+            steps.push(before - scale);
+            assert!(scale >= 0.5, "no overshoot");
         }
-        assert_eq!(scale, 0.5);
-        assert!(ease(1.0, 0.5, 0.004) > 0.98, "eases in, no jump");
-        // as fast from 1 to 1/2 as from 1/2 to 1/4: the same 63 % of the way
-        let factor = |from: f64, to: f64| (ease(from, to, 0.15) / from).ln() / (to / from).ln();
-        assert!((factor(1.0, 0.5) - factor(0.5, 0.25)).abs() < 1e-9);
-        assert!((factor(1.0, 0.5) - (1.0 - (-1f64).exp())).abs() < 1e-9);
+        assert_eq!((scale, speed), (0.5, 0.0));
+        // sets off slowly: each of the first frames moves further than the last
+        assert!(steps[0] < steps[1] && steps[1] < steps[2], "{steps:?}");
+        assert!(
+            steps[0] < 0.03,
+            "no jump on the first frame: the old curve made 0.07"
+        );
+        // as fast from 1 to 1/2 as from 1/2 to 1/4
+        let octaves = |from: f64, to: f64| (ease(from, to, 0.0, 0.15).0 / from).log2();
+        assert!((octaves(1.0, 0.5) - octaves(0.5, 0.25)).abs() < 1e-9);
     }
 
     #[test]
