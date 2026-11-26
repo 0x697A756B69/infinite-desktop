@@ -36,7 +36,11 @@
 
         # niri with floating windows allowed fully off-screen, in fixed pixels.
         packages.niri = inputs'.niri.packages.niri.overrideAttrs (o: {
-          patches = (o.patches or []) ++ [./nix/niri-floating-offscreen.patch];
+          patches = (o.patches or []) ++ [
+            ./nix/niri-floating-offscreen.patch
+            # the dragged window keeps its position in the IPC, for edge pushes
+            ./nix/niri-move-position.patch
+          ];
         });
 
         # labwc with a control socket at $LABWC_SOCK, for the daemon.
