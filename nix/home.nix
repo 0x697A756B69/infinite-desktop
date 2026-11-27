@@ -3,10 +3,9 @@
 # module; for Hyprland it writes ~/.config/hypr/infinite-desktop.lua, loaded
 # with require("infinite-desktop") from hyprland.lua; for niri it writes
 # ~/.config/niri/infinite-desktop.kdl, included at the end of config.kdl; for
-# sway it writes ~/.config/sway/infinite-desktop, included at the end of its
-# config (by itself with Home Manager's sway module); for mango it writes
-# ~/.config/mango/infinite-desktop.conf, sourced at the top of its config; for
-# labwc it needs Home Manager's labwc module, which writes rc.xml and autostart.
+# mango it writes ~/.config/mango/infinite-desktop.conf, sourced at the top of
+# its config; for labwc it needs Home Manager's labwc module, which writes
+# rc.xml and autostart.
 self: {
   config,
   options,
@@ -49,23 +48,6 @@ self: {
       else lib.toUpper s) (lib.init parts);
   in
     lib.concatStringsSep " + " (mods ++ [(lib.toLower (lib.last parts))]);
-  # "Mod+D" → "Mod4+d": Mod is Mod4 (Super), a letter in lower case
-  swayCombo = combo: let
-    parts = lib.splitString "+" combo;
-    mods = map (s:
-      if s == "Mod"
-      then "Mod4"
-      else s) (lib.init parts);
-    key = lib.last parts;
-  in
-    lib.concatStringsSep "+" (mods
-      ++ [
-        (
-          if lib.stringLength key == 1
-          then lib.toLower key
-          else key
-        )
-      ]);
   # "Mod+Shift+Left" → "SUPER+SHIFT,Left": modifiers in capitals, NONE without any
   mangoCombo = combo: let
     parts = lib.splitString "+" combo;
@@ -111,7 +93,7 @@ in {
       description = "The infinite-desktop package.";
     };
     compositor = lib.mkOption {
-      type = lib.types.enum ["umbriel" "hyprland" "niri" "sway" "mango" "labwc"];
+      type = lib.types.enum ["umbriel" "hyprland" "niri" "mango" "labwc"];
       default = "umbriel";
       description = "Where to start the daemon and bind the keys.";
     };
@@ -190,14 +172,6 @@ in {
           '';
       };
     }
-    (lib.mkIf (cfg.compositor == "sway") {
-      xdg.configFile."sway/infinite-desktop".text =
-        ''
-          # infinite-desktop: end your sway config with include ~/.config/sway/infinite-desktop
-          exec ${exe} daemon
-        ''
-        + lib.concatMapStrings (b: "bindsym ${swayCombo b.combo} exec ${exe} ${b.command}\n") binds;
-    })
     (lib.mkIf (cfg.compositor == "mango") {
       xdg.configFile."mango/infinite-desktop.conf".text =
         ''
@@ -206,10 +180,6 @@ in {
         ''
         + lib.concatMapStrings (b: "bind=${mangoCombo b.combo},spawn,${exe} ${b.command}\n") binds;
     })
-    # Home Manager's sway module writes the config: the include goes at its end
-    (lib.optionalAttrs (options ? wayland.windowManager.sway) (lib.mkIf (cfg.compositor == "sway") {
-      wayland.windowManager.sway.extraConfig = lib.mkAfter "include ~/.config/sway/infinite-desktop";
-    }))
     # labwc has no include: through Home Manager's labwc module, last so
     # that our keys replace the ones bound before
     (lib.optionalAttrs (options ? wayland.windowManager.labwc) (lib.mkIf (cfg.compositor == "labwc") {

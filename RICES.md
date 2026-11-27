@@ -210,3 +210,10 @@ infini avec Alt, clavier azerty).
   donc pas de double barre.
 - Après un retour dans niri, un démon `infinite-desktop` de la session
   précédente peut rester en vie (socket niri mort) : sans effet, mais à tuer.
+
+## nwg-shell (sway), sous NixOS : écarté
+
+Testé le 2026-12-05 (nwg-shell assemblé à partir de ses briques nixpkgs, config
+sway du skel de l'installeur). sway n'a aucune animation, par conception : le
+pan reste fluide, mais l'ouverture, la fermeture et le passage en tuiles sont
+instantanés. Éliminatoire : la prise en charge de sway est retirée du projet.
