@@ -1,0 +1,14 @@
+--- a/src/animation/client.c	2026-12-05 15:01:20.691337769 +0100
++++ b/src/animation/client.c	2026-12-05 15:01:24.446108326 +0100
+@@ -1597,7 +1597,10 @@
+ 		c->geom.height = MANGO_MAX(1 + 2 * (int32_t)c->bw, c->geom.height);
+ 	} else {
+ 		c->geom = geo;
+-		client_set_bounds(c, bbox);
++		// infinite-desktop: a floating window moved by command may leave the
++		// screens, it lies on a canvas wider than them
++		if (!c->isfloating || opts.interact)
++			client_set_bounds(c, bbox);
+ 	}
+ 
+ 	if (!c->no_size_hint && !c->ismaximizescreen && !c->isfullscreen &&

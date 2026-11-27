@@ -266,6 +266,10 @@ impl Compositor for Conn {
 
     /// mango centres a window that floats, its size its own: give back the
     /// one it had on the canvas.
+    fn floats_in_place(&self) -> bool {
+        false
+    }
+
     fn restore_sizes(&mut self, sizes: &[(String, i32, i32)]) -> io::Result<()> {
         let commands: Vec<String> = sizes
             .iter()

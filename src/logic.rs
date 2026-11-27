@@ -55,6 +55,19 @@ pub struct SavedWindow {
     pub title: String,
 }
 
+impl From<&Window> for SavedWindow {
+    fn from(w: &Window) -> Self {
+        SavedWindow {
+            x: w.x,
+            y: w.y,
+            w: w.w,
+            h: w.h,
+            class: w.app_id.clone(),
+            title: w.title.clone(),
+        }
+    }
+}
+
 /// workspace → window id → window
 pub type Saved = BTreeMap<String, BTreeMap<String, SavedWindow>>;
 
@@ -293,17 +306,9 @@ pub fn toggle(saved: &mut Saved, workspace: &str, windows: &[Window]) -> Vec<Act
     if floating.is_empty() {
         return here.map(toggle_floating).collect();
     }
-    let positions = floating.iter().map(|w| {
-        let saved = SavedWindow {
-            x: w.x,
-            y: w.y,
-            w: w.w,
-            h: w.h,
-            class: w.app_id.clone(),
-            title: w.title.clone(),
-        };
-        (w.id.clone(), saved)
-    });
+    let positions = floating
+        .iter()
+        .map(|w| (w.id.clone(), SavedWindow::from(*w)));
     saved.insert(workspace.to_string(), positions.collect());
     floating.iter().map(|w| toggle_floating(w)).collect()
 }

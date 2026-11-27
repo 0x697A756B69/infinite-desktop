@@ -43,6 +43,12 @@
           ];
         });
 
+        # mango with floating windows allowed fully off-screen when moved by
+        # command (still kept in reach when dragged with the mouse).
+        packages.mango = pkgs.mango.overrideAttrs (o: {
+          patches = (o.patches or []) ++ [./nix/mango-floating-offscreen.patch];
+        });
+
         # labwc with a control socket at $LABWC_SOCK, for the daemon.
         packages.labwc = pkgs.labwc.overrideAttrs (o: {
           patches = (o.patches or []) ++ [./nix/labwc-ipc.patch];

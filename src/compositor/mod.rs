@@ -33,6 +33,11 @@ pub trait Compositor {
     fn restore_sizes(&mut self, _sizes: &[(String, i32, i32)]) -> io::Result<()> {
         Ok(())
     }
+    /// Whether a window that floats again lands where it was tiled, rather
+    /// than where the compositor puts it (mango centres them all).
+    fn floats_in_place(&self) -> bool {
+        true
+    }
     /// Whether it can capture a window off screen, for the zoomed-out view.
     fn captures_offscreen(&self) -> bool {
         true

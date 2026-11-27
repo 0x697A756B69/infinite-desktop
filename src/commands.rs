@@ -62,6 +62,20 @@ pub fn toggle(gap: i32) -> io::Result<()> {
     if saved != before {
         fs::write(&state, serde_json::to_string_pretty(&saved)?)?;
     }
+    // all tiled and no place kept: each window stays where it is tiled, which
+    // mango forgets as it floats them (it centres them all, one on another)
+    let positions = match positions {
+        None if !floating && !conn.floats_in_place() => {
+            let here = windows.iter().filter(|w| w.workspace == workspace);
+            actions.extend(here.clone().map(|w| Action::MoveTo {
+                window: w.id.clone(),
+                x: w.x,
+                y: w.y,
+            }));
+            Some(here.map(|w| (w.id.clone(), w.into())).collect())
+        }
+        positions => positions,
+    };
     let Some(positions) = positions else {
         if columns.is_empty() {
             return conn.send(&actions);
