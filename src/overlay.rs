@@ -502,7 +502,7 @@ impl Overlay {
         if self.rest(scale, dx, dy, center)? {
             return Ok(());
         }
-        let wanted = ((1.0 / scale).log2().floor() as usize).min(2);
+        let wanted = ((1.0 / scale).log2().floor() as usize).min(LEVELS);
         let screen = (self.screen.w, self.screen.h);
         let mut blur = Vec::new();
         for t in &mut self.thumbs {
@@ -989,12 +989,15 @@ type Image = (Vec<u8>, i32, i32);
 /// Padded pixels, each level with its size, margin left out.
 type Levels = Vec<(Vec<u8>, i32, i32)>;
 
-/// `pixels` of a `w`×`h` image halved, then halved again, each inside a
-/// clear margin.
+/// How many times a thumbnail is halved: down to the smallest zoom, 1/16.
+const LEVELS: usize = 4;
+
+/// `pixels` of a `w`×`h` image halved again and again, each inside a clear
+/// margin.
 fn smaller(pixels: &[u8], mut w: i32, mut h: i32) -> Levels {
     let mut levels: Levels = Vec::new();
     let mut current = None;
-    for _ in 1..=2 {
+    for _ in 0..LEVELS {
         let from = current.as_deref().unwrap_or(pixels);
         let next = if w > 1 && h > 1 {
             let halved = half(from, w, h);

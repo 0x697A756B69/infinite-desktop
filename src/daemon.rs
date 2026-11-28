@@ -196,6 +196,7 @@ fn gesture(
     let mut zoom: Option<Zoom> = None;
     let (mut ahead, mut tried) = (None::<Ahead>, false); // one try per zoom
     let mut target = 1.0; // the scale the zoom heads for
+    let mut fitting = false; // the first notch out: to the scale that shows every window
     let mut still = false; // the compositor's move animation turned off
     let frame = c.frame()?;
     let (mut last, mut next) = (Instant::now(), Instant::now() + frame);
@@ -246,9 +247,7 @@ fn gesture(
                 c.animate(Animation::Moves, false)?;
                 still = true;
             }
-            // the motion of the frame where the keys went up still counts
-            let input = (mods.pan() || pan != [0.0; 2]).then_some(pan);
-            let (mut dx, mut dy) = camera.step(input, dt.as_secs_f64());
+            let (mut dx, mut dy) = camera.step(pan);
             let capturing = ahead.as_mut().is_some_and(Ahead::capturing);
             if capturing {
                 // the windows are off screen for the capture: the camera
@@ -257,11 +256,14 @@ fn gesture(
                 (dx, dy) = (0, 0);
             }
             // zoomed out only while the keys are held
-            target = if mods.pan() {
-                logic::zoom(target, wheel)
-            } else {
-                1.0
-            };
+            if !mods.pan() {
+                (target, fitting) = (1.0, false);
+            } else if target == 1.0 && wheel < 0 {
+                // a notch to start, until the view knows the windows
+                (target, fitting) = (logic::zoom(1.0, -1), true);
+            } else if wheel != 0 {
+                (target, fitting) = (logic::zoom(target, wheel), false);
+            }
             if zoom.is_none() && !tried && mods.pan() {
                 ahead = logged(Ahead::start(c))?;
                 tried = true;
@@ -275,7 +277,7 @@ fn gesture(
                     Err(e) => {
                         eprintln!("infinite-desktop: zoom: {e}");
                         c.animate(Animation::Layers, true)?;
-                        target = 1.0;
+                        (target, fitting) = (1.0, false);
                     }
                 }
                 last = Instant::now(); // the time spent opening is no step of the zoom
@@ -284,6 +286,9 @@ fn gesture(
                 None => shift(c, None, dx, dy)?,
                 // the hidden windows wait: they move once, when the view goes
                 Some(z) => {
+                    if fitting {
+                        (target, fitting) = (z.fit, false);
+                    }
                     (z.scale, z.speed) = logic::ease(z.scale, target, z.speed, dt.as_secs_f64());
                     z.overlay.frame(z.scale, dx, dy)?;
                     z.moved = (z.moved.0 + dx, z.moved.1 + dy);
@@ -334,6 +339,7 @@ struct Zoom {
     hidden: Vec<String>,     // the real windows: they come back when it goes
     moved: (i32, i32),       // by the pan meanwhile
     focused: Option<String>, // given back at the end
+    fit: f64,                // the scale that shows every window
 }
 
 /// The floating windows of the active workspace, the focused one last, the
@@ -492,6 +498,7 @@ impl Zoom {
             hidden: Vec::new(),
             moved: (0, 0),
             focused,
+            fit: logic::fit(&windows, c.screen()?),
         };
         // before the move: a half hide is undone too
         zoom.hidden = windows.into_iter().map(|w| w.id).collect();

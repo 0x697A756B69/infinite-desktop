@@ -434,12 +434,43 @@ pub fn shuffle<T>(items: &mut [T], rng: &mut Rng) {
     }
 }
 
+/// Wheel notches from a scale of 1 to the smallest, 1/16.
+const ZOOM_NOTCHES: i32 = 16;
+
 /// The screen scale `notches` wheel notches away from `scale`: levels are
-/// powers of 2^(1/4), from 1/4 to 1, as the canvas only zooms out.
+/// powers of 2^(1/4), from 1/16 to 1, as the canvas only zooms out.
 pub fn zoom(scale: f64, notches: i32) -> f64 {
     let level = (scale.log2() * 4.0).round() as i32 + notches;
-    2f64.powf(f64::from(level.clamp(-8, 0)) / 4.0)
+    2f64.powf(f64::from(level.clamp(-ZOOM_NOTCHES, 0)) / 4.0)
 }
+
+/// The scale that shows all of `windows` on `screen`, zoomed around its
+/// centre, with a margin: at least one notch out, at most down to 1/16.
+/// Read when the view opens: a notch while it goes back to 1 fits again.
+pub fn fit(windows: &[Window], screen: Screen) -> f64 {
+    let (cx, cy) = (
+        f64::from(screen.x) + f64::from(screen.w) / 2.0,
+        f64::from(screen.y) + f64::from(screen.h) / 2.0,
+    );
+    // how far from the centre a window reaches, along one axis
+    let reach = |start: i32, len: i32, c: f64| {
+        (f64::from(start) - c)
+            .abs()
+            .max((f64::from(start + len) - c).abs())
+    };
+    let room = |len: i32| f64::from(len) / 2.0 * (1.0 - FIT_MARGIN);
+    windows
+        .iter()
+        .fold(1.0_f64, |scale, w| {
+            scale
+                .min(room(screen.w) / reach(w.x, w.w, cx))
+                .min(room(screen.h) / reach(w.y, w.h, cy))
+        })
+        .clamp(zoom(1.0, -ZOOM_NOTCHES), zoom(1.0, -1))
+}
+
+/// Part of the screen left clear around the windows of a fitted zoom.
+const FIT_MARGIN: f64 = 0.05;
 
 /// One frame of `dt` seconds of the zoom heading from `from` to `to` at
 /// `speed`, in octaves of the scale per second: a critically damped spring,
@@ -620,63 +651,39 @@ pub fn edge_push(dragged: &Window, screen: Screen, mdx: i32, mdy: i32) -> (i32, 
     )
 }
 
-/// Seconds for the canvas to cover 63 % of the way to where the mouse took it.
-const FOLLOW: f64 = 0.035;
-/// Averaging window of the mouse speed that the glide inherits.
-const VELOCITY: f64 = 0.040;
-/// After release, the glide speed drops by e every this many seconds.
-const GLIDE: f64 = 0.180;
-/// Glide speed in px/s under which the canvas stops.
-const STOP_SPEED: f64 = 25.0;
 /// Seconds for the zoom to go 63 % of the way to its target.
 const ZOOM_EASE: f64 = 0.15; // long enough for wheel notches to blend into one move
 
-/// Pans like a game camera: the canvas eases toward where the mouse took it
-/// and, once released, glides on at the speed it had, slowing down.
+/// Pans like the Python original: the canvas moves with the mouse, pixel for
+/// pixel, and stops when it stops.
 #[derive(Default)]
 pub struct Camera {
-    target: [f64; 2],
-    pos: [f64; 2],
-    sent: [f64; 2], // whole pixels already moved
-    vel: [f64; 2],  // px/s
+    owed: [f64; 2], // the move not made yet: fractions and deferred moves
 }
 
 impl Camera {
-    /// One frame of `dt` seconds: `input` is the mouse motion since the last
-    /// frame, `None` once released. Returns the whole pixels to move by.
-    pub fn step(&mut self, input: Option<[f64; 2]>, dt: f64) -> (i32, i32) {
+    /// One frame: `input` is the mouse motion since the last frame. Returns
+    /// the whole pixels to move by, a deferred move included.
+    pub fn step(&mut self, input: [f64; 2]) -> (i32, i32) {
+        let mut moved = [0; 2];
         for i in 0..2 {
-            if let Some(input) = input {
-                self.target[i] += input[i];
-                self.vel[i] += (input[i] / dt - self.vel[i]) * (1.0 - (-dt / VELOCITY).exp());
-            } else {
-                self.target[i] += self.vel[i] * dt;
-                self.vel[i] *= (-dt / GLIDE).exp();
-            }
-            self.pos[i] += (self.target[i] - self.pos[i]) * (1.0 - (-dt / FOLLOW).exp());
+            self.owed[i] += input[i];
+            let whole = self.owed[i].round();
+            self.owed[i] -= whole;
+            moved[i] = whole as i32;
         }
-        let gap = (self.target[0] - self.pos[0]).hypot(self.target[1] - self.pos[1]);
-        if input.is_none() && self.vel[0].hypot(self.vel[1]) < STOP_SPEED && gap < 0.5 {
-            (self.pos, self.vel) = (self.target, [0.0; 2]);
-        }
-        let want = self.pos.map(f64::round);
-        let moved = (want[0] - self.sent[0], want[1] - self.sent[1]);
-        self.sent = want;
-        (moved.0 as i32, moved.1 as i32)
+        (moved[0], moved[1])
     }
 
-    /// A move the canvas could not make yet: the camera catches it up
-    /// smoothly instead, as when it trails the mouse.
+    /// A move the canvas could not make yet: made at once on the next frame.
     pub fn defer(&mut self, dx: i32, dy: i32) {
-        for (i, d) in [dx, dy].into_iter().enumerate() {
-            self.pos[i] -= f64::from(d);
-            self.sent[i] -= f64::from(d);
-        }
+        self.owed[0] += f64::from(dx);
+        self.owed[1] += f64::from(dy);
     }
 
-    /// Still gliding or catching up after release.
+    /// Still owes a deferred move.
     pub fn moving(&self) -> bool {
-        self.vel != [0.0; 2] || self.pos != self.target
+        self.owed.iter().any(|v| v.abs() > 0.5)
     }
 }
 
@@ -929,60 +936,31 @@ mod tests {
         }
     }
 
-    const DT: f64 = 0.016;
-
-    /// Runs frames without new input until the camera stops (or 5 s), adding up the moves.
-    fn settle(cam: &mut Camera, held: bool, mut total: (i32, i32)) -> (i32, i32) {
-        for _ in 0..300 {
-            let (dx, dy) = cam.step(held.then_some([0.0; 2]), DT);
-            total = (total.0 + dx, total.1 + dy);
-        }
-        total
-    }
-
     #[test]
-    fn camera_held_eases_to_the_mouse() {
+    fn camera_follows_the_mouse_exactly() {
         let mut cam = Camera::default();
-        let first = cam.step(Some([100.0, -40.0]), DT);
-        assert!(first.0 > 0 && first.0 < 100, "trails the mouse: {first:?}");
-        assert_eq!(settle(&mut cam, true, first), (100, -40));
+        assert_eq!(cam.step([100.0, -40.0]), (100, -40));
+        assert_eq!(cam.step([0.3, 0.0]), (0, 0));
+        assert_eq!(cam.step([0.3, 0.0]), (1, 0), "carries the fractions");
+        assert!(!cam.moving(), "no glide after the mouse stops");
     }
 
     #[test]
-    fn camera_glides_after_release_then_stops() {
-        let mut cam = Camera::default();
-        let mut total = (0, 0);
-        for _ in 0..10 {
-            let (dx, dy) = cam.step(Some([20.0, 0.0]), DT);
-            total = (total.0 + dx, total.1 + dy);
-        }
-        let total = settle(&mut cam, false, total);
-        let mouse = 10 * 20;
-        assert!(total.0 > mouse + 100, "glides on past the mouse: {total:?}");
-        assert_eq!(total.1, 0);
-        assert!(!cam.moving());
-    }
-
-    #[test]
-    fn camera_catches_up_a_deferred_move_smoothly() {
+    fn camera_makes_a_deferred_move_at_once() {
         let mut cam = Camera::default();
         for _ in 0..6 {
-            let (dx, dy) = cam.step(Some([50.0, 20.0]), DT);
+            let (dx, dy) = cam.step([50.0, 20.0]);
             cam.defer(dx, dy); // held back: nothing moved
         }
-        let first = cam.step(Some([0.0; 2]), DT);
-        assert!(
-            first.0 > 0 && first.0 < 150,
-            "eases back rather than jumping 300 px: {first:?}"
-        );
-        assert_eq!(settle(&mut cam, true, first), (300, 120));
+        assert!(cam.moving());
+        assert_eq!(cam.step([0.0; 2]), (300, 120));
+        assert!(!cam.moving());
     }
 
     #[test]
     fn camera_without_motion_stays_put() {
         let mut cam = Camera::default();
-        assert_eq!(cam.step(Some([0.0; 2]), DT), (0, 0));
-        assert_eq!(cam.step(None, DT), (0, 0));
+        assert_eq!(cam.step([0.0; 2]), (0, 0));
         assert!(!cam.moving());
     }
 
@@ -1329,7 +1307,33 @@ mod tests {
     }
 
     #[test]
-    fn zoom_moves_out_by_quarter_octaves_down_to_a_quarter() {
+    fn zoom_fits_every_window_on_screen() {
+        let screen = Screen {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 1000,
+        };
+        let at = |x: i32, y: i32| -> Window {
+            serde_json::from_str(&format!(
+                r#"{{"id":"a","x":{x},"y":{y},"w":100,"h":100,"floating":true,"workspace":"1","app_id":"","title":""}}"#
+            ))
+            .unwrap()
+        };
+        // reaches 2000 px right of the centre: 475 px of room once the margin is taken
+        let scale = fit(&[at(400, 400), at(2400, 450)], screen);
+        assert!((scale - 475.0 / 2000.0).abs() < 1e-9, "{scale}");
+        assert_eq!(
+            fit(&[at(400, 400)], screen),
+            zoom(1.0, -1),
+            "at least a notch"
+        );
+        assert_eq!(fit(&[at(90_000, 0)], screen), 1.0 / 16.0, "at most 1/16");
+        assert_eq!(fit(&[], screen), zoom(1.0, -1));
+    }
+
+    #[test]
+    fn zoom_moves_out_by_quarter_octaves_down_to_a_sixteenth() {
         assert_eq!(zoom(1.0, -4), 0.5);
         assert_eq!(zoom(0.5, 1), 2f64.powf(-0.75));
         assert_eq!(
@@ -1337,7 +1341,7 @@ mod tests {
             1.0,
             "a scale read back rounded still finds its level"
         );
-        assert_eq!(zoom(0.25, -1), 0.25);
+        assert_eq!(zoom(1.0 / 16.0, -1), 1.0 / 16.0);
         assert_eq!(zoom(1.0, 1), 1.0, "no zoom in");
     }
 
