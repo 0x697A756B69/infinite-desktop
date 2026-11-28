@@ -446,7 +446,7 @@ pub fn zoom(scale: f64, notches: i32) -> f64 {
 
 /// The scale that shows all of `windows` on `screen`, zoomed around its
 /// centre, with a margin: at least one notch out, at most down to 1/16.
-/// Read when the view opens: a notch while it goes back to 1 fits again.
+/// Read when the view opens: only its first notch fits.
 pub fn fit(windows: &[Window], screen: Screen) -> f64 {
     let (cx, cy) = (
         f64::from(screen.x) + f64::from(screen.w) / 2.0,
@@ -487,7 +487,7 @@ pub fn ease(from: f64, to: f64, speed: f64, dt: f64) -> (f64, f64) {
     let scale = to * ((x + pull) * fade).exp2();
     let speed = (speed - w * pull) * fade;
     // under half a pixel of a wide screen: a later snap shows on the text
-    if (to - scale).abs() < 0.0002 && speed.abs() < 0.002 {
+    if (to.log2() - scale.log2()).abs() < 0.0002 && speed.abs() < 0.002 {
         (to, 0.0)
     } else {
         (scale, speed)

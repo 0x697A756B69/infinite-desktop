@@ -8,8 +8,8 @@ It is a Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodsco
 
 A small daemon watches your keyboards and mice and moves the floating windows of the active workspace:
 
-- **Super+Alt + mouse**: pan the whole canvas. It moves like a game camera: the canvas eases after the mouse and glides on a little when you let go. While panning, the mouse belongs to the daemon, so the compositor sees no clicks or motion. Fullscreen and maximized windows stay put.
-- **Super+Alt + wheel**: zoom out to see more of the canvas, down to a quarter. Each window is shown as a snapshot, scaled by the compositor around the screen center, over your wallpaper (the real windows hide meanwhile); panning still works, faster the further out you are. Letting go of the keys zooms back in where you panned to.
+- **Super+Alt + mouse**: pan the whole canvas. The canvas follows the mouse pixel for pixel and stops when it stops. While panning, the mouse belongs to the daemon, so the compositor sees no clicks or motion. Fullscreen and maximized windows stay put.
+- **Super+Alt + wheel**: zoom out to see more of the canvas: the first notch fits every window on screen, each further notch goes a step further or closer, down to 1/16. Each window is shown as a snapshot, scaled by the compositor around the screen center, over your wallpaper (the real windows hide meanwhile); panning still works, faster the further out you are. Letting go of the keys zooms back in where you panned to.
 - **New windows on a canvas**: when every window of a workspace floats, an app that opens there tiled is floated onto a free spot of the canvas, and the canvas glides to bring it to the middle of the screen. Dialogs and fullscreen windows are left alone.
 - **Super+click drag**: the compositor moves the window. When it reaches a screen edge, the rest of the canvas is pushed the other way.
 

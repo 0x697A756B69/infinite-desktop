@@ -90,7 +90,7 @@ struct Thumb {
     sub: wl_subsurface::WlSubsurface,
     viewport: wp_viewport::WpViewport,
     rect: [f64; 4],
-    /// The snapshot at full, half and quarter size, like a game's mipmaps:
+    /// The snapshot at full size and halved down to 1/16, like a game's mipmaps:
     /// the compositor never shrinks one more than twice, which would make text
     /// shimmer. Each with its size, margin left out.
     levels: Vec<(wl_buffer::WlBuffer, (i32, i32))>,

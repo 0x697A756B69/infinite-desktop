@@ -258,7 +258,7 @@ fn gesture(
             // zoomed out only while the keys are held
             if !mods.pan() {
                 (target, fitting) = (1.0, false);
-            } else if target == 1.0 && wheel < 0 {
+            } else if target == 1.0 && wheel < 0 && zoom.is_none() {
                 // a notch to start, until the view knows the windows
                 (target, fitting) = (logic::zoom(1.0, -1), true);
             } else if wheel != 0 {
