@@ -12,3 +12,18 @@
  	}
  
  	if (!c->no_size_hint && !c->ismaximizescreen && !c->isfullscreen &&
+--- a/src/manage/monitor.c	2026-12-05 15:19:39.395684616 +0100
++++ b/src/manage/monitor.c	2026-12-05 15:19:39.400536784 +0100
+@@ -1160,8 +1160,10 @@
+ 			}
+ #endif
+ 			// floating window position auto adjust the change of monitor
+-			// position
+-			if (c->isfloating && c->mon == m) {
++			// position (infinite-desktop: only when it changed, a config
++			// reload would otherwise bring back the windows off the screens)
++			if (c->isfloating && c->mon == m &&
++				(mon_pos_offsetx || mon_pos_offsety)) {
+ 				c->geom.x += mon_pos_offsetx;
+ 				c->geom.y += mon_pos_offsety;
+ 				c->float_geom = c->geom;
