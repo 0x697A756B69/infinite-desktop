@@ -211,6 +211,44 @@ infini avec Alt, clavier azerty).
 - Après un retour dans niri, un démon `infinite-desktop` de la session
   précédente peut rester en vie (socket niri mort) : sans effet, mais à tuer.
 
+## mango-config (mango), sous NixOS
+
+État : validé le 2026-12-05 (rice officiel de l'auteur de mango : mangobar,
+swaync, rofi, foot, wlogout ; bureau infini avec Super et Alt, clavier azerty).
+
+### Ce qu'il faut
+
+- Inputs du flake : `github:DreamMaoMao/mango-config` (`flake = false`) et
+  `github:mangowm/mangobar`.
+- mango du flake du bureau infini (`packages.mango`, patché : une fenêtre
+  flottante peut quitter les écrans, et ni `updatemons` ni le rechargement de
+  la config ne la ramènent au bord).
+- La config du dépôt, en lecture seule, avec
+  `source=~/.config/mango/infinite-desktop.conf` en première ligne de
+  `config.conf`, `xkb_rules_layout=fr`, les variables fcitx retirées et les
+  chemins Arch d'`autostart.sh` remplacés (portail wlr, agent polkit), puis
+  `patchShebangs` sur les scripts.
+
+### Conflits avec le bureau infini
+
+- mango garde la première définition d'un raccourci : commenter dans
+  `bind.conf` Super+flèches (`viewtoleft`, `viewtoright`), Super+Maj+flèches
+  (`move_client`), Super+Ctrl+flèches (`tagtoleft`, `tagtoright`) et Super+G
+  (`toggleglobal`).
+- Alt+flèches (`focusdir`) : remplacés par `infinite-desktop navigate`, comme
+  Super+flèches.
+- Alt+\ (`togglefloating`) : en azerty, même touche qu'Alt+8 (tag 8).
+
+### Pièges
+
+- La vue d'ensemble des espaces (`toggleworkspaceoverview`) n'existe pas dans
+  mango 0.18.6 (nixpkgs) : le rice suit la version git.
+- mango et Plasma posent chacun une session par défaut : forcer
+  `services.displayManager.defaultSession`.
+- `setoption` (animations pendant le dézoom) recharge toute la config : sans
+  le patch, les fenêtres se regroupent au bord après un dézoom ou un pan
+  rapide.
+
 ## nwg-shell (sway), sous NixOS : écarté
 
 Testé le 2026-12-05 (nwg-shell assemblé à partir de ses briques nixpkgs, config
