@@ -39,9 +39,6 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1 as layer_shell, zwlr_layer_surface_v1 as layer_surface,
 };
 
-/// The `level` of a thumbnail showing its sharp image, not one of its levels.
-const SHARP: usize = usize::MAX - 1;
-
 /// Longest wait for the compositor: the daemon holds the mice while it waits.
 const TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -50,8 +47,10 @@ pub struct Overlay {
     state: State,
     screen: Screen,
     surface: wl_surface::WlSurface,
-    _layer: layer_surface::ZwlrLayerSurfaceV1, // the view lasts as long as it
-    background: wl_buffer::WlBuffer,           // see-through
+    /// Only kept: the view goes with it.
+    _layer: layer_surface::ZwlrLayerSurfaceV1,
+    /// A clear pixel over the whole screen, the wallpaper showing through.
+    background: wl_buffer::WlBuffer,
     /// The compositor's blur behind the windows, like behind the real ones:
     /// asked by the view itself, as Hyprland blurs no subsurface.
     effect: Option<effect::ExtBackgroundEffectSurfaceV1>,
@@ -94,9 +93,20 @@ struct Thumb {
     /// the compositor never shrinks one more than twice, which would make text
     /// shimmer. Each with its size, margin left out.
     levels: Vec<(wl_buffer::WlBuffer, (i32, i32))>,
-    level: usize, // the one attached, none at first
+    level: Level, // the one attached, none at first
     /// The window's corners, rounding and power, blurred behind; none for a shadow.
     corners: Option<(f64, f64)>,
+}
+
+/// What a thumbnail shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    /// Nothing: off screen, shown again with a buffer.
+    None,
+    /// Its sharp image, made while the zoom rests.
+    Sharp,
+    /// One of its `levels`.
+    Mip(usize),
 }
 
 #[derive(Default)]
@@ -152,7 +162,7 @@ impl Overlay {
         wait(&mut queue, &mut state, "configure", |s| {
             s.configured.is_some()
         })?;
-        layer.ack_configure(state.configured.unwrap_or_default());
+        layer.ack_configure(state.configured.expect("configured since the wait"));
         let effect = found
             .effects
             .as_ref()
@@ -207,7 +217,8 @@ impl Overlay {
             .iter()
             .enumerate()
             .map(|(i, w)| {
-                let toplevel = &self.state.toplevels[id(&self.state, w).unwrap_or_default()].0;
+                let toplevel =
+                    &self.state.toplevels[id(&self.state, w).expect("listed since the wait")].0;
                 let source = self.globals.toplevels.create_source(toplevel, qh, ());
                 self.globals
                     .copy
@@ -224,7 +235,7 @@ impl Overlay {
         self.state.copied = vec![false; windows.len()];
         for (i, (session, &(w, h, format))) in sessions.iter().zip(&self.state.formats).enumerate()
         {
-            let format = format.unwrap_or(Format::Argb8888); // known since the wait
+            let format = format.expect("known since the wait");
             let (buffer, file) = buffer(&self.globals.shm, qh, w, h, format, &[])?;
             self.copy(session, &buffer, w, h, i);
             captures.push((buffer, file, (w, h, format)));
@@ -271,7 +282,12 @@ impl Overlay {
                         let mut pixels = vec![0; (w * h * 4) as usize];
                         file.read_exact_at(&mut pixels, 0)?;
                         Ok(prepare(
-                            pixels, w, h, format, rect, decoration, active, alpha,
+                            (pixels, w, h),
+                            format,
+                            rect,
+                            decoration,
+                            active,
+                            alpha,
                         ))
                     });
                     (shade, thumb)
@@ -291,7 +307,15 @@ impl Overlay {
             capture.destroy(); // copied out: its memory goes with the file
         }
         let mut full = Vec::new();
-        for ((image, padded, rect), corners) in prepared {
+        for (
+            Prepared {
+                image,
+                padded,
+                rect,
+            },
+            corners,
+        ) in prepared
+        {
             let thumb = self.thumb(vec![(padded, image.1, image.2)], rect, corners)?;
             self.thumbs.push(thumb);
             full.push(image);
@@ -300,15 +324,7 @@ impl Overlay {
         self.images = Arc::clone(&full);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let smaller = std::thread::scope(|scope| {
-                let jobs: Vec<_> = full
-                    .iter()
-                    .map(|(pixels, w, h)| scope.spawn(|| smaller(pixels, *w, *h)))
-                    .collect();
-                jobs.into_iter()
-                    .map(|job| job.join().expect("a thumbnail panicked"))
-                    .collect()
-            });
+            let smaller = par_map(full.iter(), |(pixels, w, h)| smaller(pixels, *w, *h));
             let _ = tx.send(smaller); // none when the zoom is over
         });
         self.smaller = Some(rx);
@@ -318,10 +334,10 @@ impl Overlay {
     /// Shared memory buffers of `prepared` levels, each with its size.
     fn buffers(&self, prepared: Levels) -> io::Result<Vec<(wl_buffer::WlBuffer, (i32, i32))>> {
         let m = 2 * MARGIN as i32;
+        let qh = &self.queue.handle();
         prepared
             .into_iter()
             .map(|(padded, w, h)| {
-                let qh = &self.queue.handle();
                 let (snapshot, _) = buffer(
                     &self.globals.shm,
                     qh,
@@ -356,7 +372,7 @@ impl Overlay {
             surface,
             rect,
             levels,
-            level: usize::MAX,
+            level: Level::None,
         })
     }
 
@@ -395,9 +411,6 @@ impl Overlay {
         frame.capture();
     }
 
-    /// Draws the canvas at `scale`, after the windows moved by `dx`, `dy`, if
-    /// the compositor has shown the last frame: frames never queue up behind
-    /// the screen.
     /// Moves the snapshots by `dx`, `dy` on the screen, for the next frame.
     pub fn shift(&mut self, dx: i32, dy: i32) {
         for t in &mut self.thumbs {
@@ -430,17 +443,8 @@ impl Overlay {
                 let screen = (self.screen.w, self.screen.h);
                 let (tx, rx) = mpsc::channel();
                 std::thread::spawn(move || {
-                    let sharp = std::thread::scope(|scope| {
-                        let jobs: Vec<_> = images
-                            .iter()
-                            .zip(&rects)
-                            .map(|(image, &rect)| {
-                                scope.spawn(move || sharp(image, rect?, center, scale, screen))
-                            })
-                            .collect();
-                        jobs.into_iter()
-                            .map(|job| job.join().expect("a thumbnail panicked"))
-                            .collect()
+                    let sharp = par_map(images.iter().zip(&rects), |(image, &rect)| {
+                        sharp(image, rect?, center, scale, screen)
                     });
                     let _ = tx.send(sharp); // none when the zoom moved on
                 });
@@ -459,7 +463,7 @@ impl Overlay {
                     };
                     let (buffer, _) =
                         buffer(&self.globals.shm, qh, w, h, Format::Argb8888, &pixels)?;
-                    t.level = SHARP; // a level again once the zoom moves
+                    t.level = Level::Sharp; // a level again once the zoom moves
                     t.surface.attach(Some(&buffer), 0, 0);
                     t.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
                     t.sub.set_position(x, y);
@@ -479,6 +483,9 @@ impl Overlay {
         }
     }
 
+    /// Draws the canvas at `scale`, after the windows moved by `dx`, `dy`, if
+    /// the compositor has shown the last frame: frames never queue up behind
+    /// the screen.
     pub fn frame(&mut self, scale: f64, dx: i32, dy: i32) -> io::Result<()> {
         self.shift(dx, dy);
         read(&mut self.queue, Duration::ZERO)?;
@@ -509,22 +516,23 @@ impl Overlay {
             let level = wanted.min(t.levels.len() - 1); // the smaller ones may come later
             let (dest, source) = place(t.rect, center, scale);
             let Some(([x, y, w, h], source)) = clip(dest, source, screen) else {
-                if t.level != usize::MAX {
-                    t.level = usize::MAX; // off screen: shown again with a buffer
+                if t.level != Level::None {
+                    t.level = Level::None;
                     t.surface.attach(None, 0, 0);
                     t.surface.commit();
                 }
                 continue;
             };
-            if level != t.level {
-                t.level = level;
-                t.surface.attach(Some(&t.levels[level].0), 0, 0);
-                t.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            // the same buffer too, as Hyprland applies a new viewport only
+            // with a buffer attached: a pixel of damage then
+            let damage = if t.level == Level::Mip(level) {
+                1
             } else {
-                // Hyprland applies a new viewport only with a buffer attached
-                t.surface.attach(Some(&t.levels[level].0), 0, 0);
-                t.surface.damage_buffer(0, 0, 1, 1);
-            }
+                i32::MAX
+            };
+            t.level = Level::Mip(level);
+            t.surface.attach(Some(&t.levels[level].0), 0, 0);
+            t.surface.damage_buffer(0, 0, damage, damage);
             let [sx, sy, sw, sh] = to_buffer(source, (t.rect[2], t.rect[3]), t.levels[level].1);
             if let Some((r, power)) = t.corners {
                 // the corners where the zoom puts them: the compositor cuts to the surface
@@ -682,7 +690,7 @@ fn clip(dest: [i32; 4], source: [f64; 4], screen: (i32, i32)) -> Option<([i32; 4
 }
 
 /// `image` of a window over `rect`, made at the very size and place the zoom
-/// at `scale` around `center` puts it, cut to the `screen`: each pixel the
+/// at `scale` around `center` puts it, cut to the `screen`: each pixel
 /// resampled like `area`. With where it goes; none off screen.
 fn sharp(
     image: &Image,
@@ -926,20 +934,25 @@ fn shadow(
     (pixels, sw, sh)
 }
 
-/// A captured window made ready to show, away from the Wayland queue: its
-/// thumbnail with `decoration` and `alpha`, its full-size level and the
-/// rect it covers on the screen.
-#[allow(clippy::too_many_arguments)]
+/// An image made ready to show, away from the Wayland queue.
+struct Prepared {
+    image: Image,
+    /// Its full-size level.
+    padded: Vec<u8>,
+    /// What it covers on the screen.
+    rect: [f64; 4],
+}
+
+/// The captured window `image` over `rect`, made ready to show with
+/// `decoration` and `alpha`.
 fn prepare(
-    mut pixels: Vec<u8>,
-    w: i32,
-    h: i32,
+    (mut pixels, w, h): Image,
     format: Format,
     rect: [f64; 4],
     decoration: &Decoration,
     active: bool,
     alpha: f64,
-) -> (Image, Vec<u8>, [f64; 4]) {
+) -> Prepared {
     if format == Format::Xrgb8888 {
         pixels.chunks_mut(4).for_each(|p| p[3] = 255);
     }
@@ -956,7 +969,11 @@ fn prepare(
             .for_each(|p| *p = ((u16::from(*p) * a + 127) / 255) as u8);
     }
     let padded = pad(&pixels, w, h);
-    ((pixels, w, h), padded, rect)
+    Prepared {
+        image: (pixels, w, h),
+        padded,
+        rect,
+    }
 }
 
 /// The shadow `s` of a `w`×`h` window over `rect`, made like `prepare`.
@@ -967,17 +984,34 @@ fn shade(
     decoration: &Decoration,
     s: &Shadow,
     active: bool,
-) -> (Image, Vec<u8>, [f64; 4]) {
+) -> Prepared {
     let color = if active { s.active } else { s.inactive };
     let (pixels, sw, sh) = shadow(w, h, decoration.rounding, decoration.power, s, color);
     let r = s.range.ceil();
     let at = [rect[0] - r + s.offset.0, rect[1] - r + s.offset.1];
     let padded = pad(&pixels, sw, sh);
-    (
-        (pixels, sw, sh),
+    Prepared {
+        image: (pixels, sw, sh),
         padded,
-        [at[0], at[1], f64::from(sw), f64::from(sh)],
-    )
+        rect: [at[0], at[1], f64::from(sw), f64::from(sh)],
+    }
+}
+
+/// `f` of each item, each on a thread of its own.
+fn par_map<T: Send, R: Send>(
+    items: impl IntoIterator<Item = T>,
+    f: impl Fn(T) -> R + Sync,
+) -> Vec<R> {
+    let f = &f;
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = items
+            .into_iter()
+            .map(|item| scope.spawn(move || f(item)))
+            .collect();
+        jobs.into_iter()
+            .map(|job| job.join().expect("a thumbnail panicked"))
+            .collect()
+    })
 }
 
 /// Pixels and the rect of the screen they go to, if any.
@@ -1107,7 +1141,7 @@ impl Dispatch<session::ExtImageCopyCaptureSessionV1, usize> for State {
             session::Event::BufferSize { width, height } => {
                 (state.formats[i].0, state.formats[i].1) = (width as i32, height as i32);
             }
-            // the first of the two that `pad` and `half` know
+            // the first of the two that `prepare` knows
             session::Event::ShmFormat {
                 format: WEnum::Value(format @ (Format::Argb8888 | Format::Xrgb8888)),
             } => {
@@ -1347,11 +1381,22 @@ mod tests {
 
     #[test]
     fn sharp_goes_where_the_zoom_puts_the_thumbnail() {
-        let image = (vec![255; 100 * 50 * 4], 100, 50);
+        // a 100×50 window, black on the left, white on the right
+        let pixels = (0..50 * 100)
+            .flat_map(|i| [if i % 100 < 50 { 0 } else { 255 }; 4])
+            .collect();
+        let image = (pixels, 100, 50);
         let rect = [10.0, 20.0, 100.0, 50.0];
+        // halved around (500, 300): from 255, 160, 50×25
         let (pixels, at) = sharp(&image, rect, (500.0, 300.0), 0.5, (1000, 600)).unwrap();
-        assert_eq!(at, place(rect, (500.0, 300.0), 0.5).0);
-        assert_eq!(pixels.len(), (at[2] * at[3] * 4) as usize);
+        assert_eq!(at, [255, 160, 50, 25]);
+        assert_eq!(pixels.len(), 50 * 25 * 4);
+        let row = &pixels[12 * 50 * 4..][..50 * 4];
+        assert!(row[4 * 4] < 10 && row[45 * 4] > 245, "{row:?}");
+        // cut to the screen, and nothing when off it
+        let (_, at) = sharp(&image, rect, (500.0, 300.0), 0.5, (270, 600)).unwrap();
+        assert_eq!(at, [255, 160, 15, 25]);
+        assert!(sharp(&image, rect, (500.0, 300.0), 0.5, (200, 600)).is_none());
     }
 
     #[test]
