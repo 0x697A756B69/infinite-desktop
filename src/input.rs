@@ -23,7 +23,7 @@ pub const KEY_LEFTCTRL: u16 = 29;
 pub const KEY_RIGHTCTRL: u16 = 97;
 pub const BTN_LEFT: u16 = 272;
 
-/// A modifier key, one bit each; left and right share it, like in the Python.
+/// A modifier key, one bit each; left and right share it.
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Modifier {
@@ -64,8 +64,12 @@ fn has(caps: &str, bit: u16) -> bool {
 }
 
 pub fn scan() -> Vec<(PathBuf, Kind)> {
-    let Ok(dir) = fs::read_dir("/sys/class/input") else {
-        return Vec::new();
+    let dir = match fs::read_dir("/sys/class/input") {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("infinite-desktop: /sys/class/input: {e}");
+            return Vec::new();
+        }
     };
     let mut found = Vec::new();
     for entry in dir.flatten() {
@@ -119,7 +123,11 @@ pub fn grab(device: &File, on: bool) -> io::Result<()> {
     Ok(())
 }
 
-// struct input_event on x86_64: 16 bytes of timeval, then type, code, value.
+// struct input_event on 64-bit systems: 16 bytes of timeval, then type, code, value.
+const _: () = assert!(
+    std::mem::size_of::<usize>() == 8,
+    "input_event layout assumes 64 bits"
+);
 pub fn parse_event(buf: &[u8; 24]) -> (u16, u16, i32) {
     (
         u16::from_ne_bytes([buf[16], buf[17]]),
@@ -146,6 +154,17 @@ mod tests {
     }
 
     #[test]
+    fn classify_mouse_without_left_button_is_none() {
+        assert_eq!(classify("1e0000 0 0 0 0", "1943"), None);
+    }
+
+    #[test]
+    fn classify_keyboard_without_super_is_none() {
+        let key = "1000000000007 ff9f207ac14057ff 9ebeffdfffefffff fffffffffffffffe";
+        assert_eq!(classify(key, "0"), None);
+    }
+
+    #[test]
     fn classify_consumer_control_is_none() {
         let key = "733eff 0 0 483ffff17aff32d bfd4444600000000 1 130c730b17c000 267bfad9415fed 9e168000004400 10000002";
         assert_eq!(classify(key, "1040"), None);
@@ -159,16 +178,18 @@ mod tests {
         fs::write(&node, "").unwrap();
         let mut watch = watch(&dir).unwrap();
         fs::set_permissions(&node, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(watch.read(&mut [0; 4096]).unwrap() > 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(watch.read(&mut [0; 4096]).unwrap()));
+        let woke = rx.recv_timeout(std::time::Duration::from_secs(2));
         fs::remove_dir_all(&dir).unwrap();
+        assert!(woke.expect("no inotify event within 2 s") > 0);
     }
 
     #[test]
     fn parse_event_reads_type_code_value() {
+        // Left Super pressed, as read on a little-endian machine.
         let mut buf = [0u8; 24];
-        buf[16..18].copy_from_slice(&1u16.to_ne_bytes());
-        buf[18..20].copy_from_slice(&125u16.to_ne_bytes());
-        buf[20..24].copy_from_slice(&1i32.to_ne_bytes());
-        assert_eq!(parse_event(&buf), (1, 125, 1));
+        buf[16..24].copy_from_slice(&[0x01, 0x00, 0x7d, 0x00, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(parse_event(&buf), (EV_KEY, KEY_LEFTMETA, 1));
     }
 }
