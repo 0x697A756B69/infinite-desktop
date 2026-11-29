@@ -6,6 +6,11 @@ const MIN_SIZE: i32 = 100;
 const NEAR_CENTER: i32 = 100;
 const PROTECTED_PENALTY: f64 = 1000.0;
 const EDGE_MARGIN: i32 = 10;
+/// Edge scrolling, in pixels per second: its speed when it starts, how much
+/// it gains each second, and its top speed.
+const EDGE_START: f64 = 400.0;
+const EDGE_GAIN: f64 = 1600.0;
+const EDGE_MAX: f64 = 3200.0;
 const PROTECTED_APPS: [&str; 10] = [
     "brave-browser",
     "chromium",
@@ -633,6 +638,61 @@ pub fn edge_push(dragged: &Window, screen: Screen, mdx: i32, mdy: i32) -> (i32, 
     )
 }
 
+/// Scrolls the canvas while a dragged window stays against the screen edge it
+/// was pushed into, without the mouse moving: slowly at first, faster the
+/// longer it stays. Pulling the window away, or off the edge, stops it.
+#[derive(Default)]
+pub struct EdgeScroll {
+    dir: [i32; 2], // the way the canvas goes, per axis: -1, 0 or 1
+    held: f64,     // seconds of scrolling
+    owed: [f64; 2],
+}
+
+impl EdgeScroll {
+    pub fn active(&self) -> bool {
+        self.dir != [0, 0]
+    }
+
+    /// One frame of `dt` seconds, `mouse` the motion since the last. Returns
+    /// how far to shift the other windows.
+    pub fn step(
+        &mut self,
+        dragged: &Window,
+        screen: Screen,
+        mouse: [i32; 2],
+        dt: f64,
+    ) -> (i32, i32) {
+        let pushed = edge_push(dragged, screen, mouse[0], mouse[1]);
+        // a mouse motion towards the edge the canvas goes from: still against it?
+        let against = edge_push(dragged, screen, -self.dir[0], -self.dir[1]);
+        for (i, (p, a)) in [(pushed.0, against.0), (pushed.1, against.1)]
+            .into_iter()
+            .enumerate()
+        {
+            self.dir[i] = if p != 0 {
+                p.signum()
+            } else if a != 0 && mouse[i] * self.dir[i] <= 0 {
+                self.dir[i]
+            } else {
+                0
+            };
+        }
+        if !self.active() {
+            *self = EdgeScroll::default();
+            return (0, 0);
+        }
+        self.held += dt;
+        let speed = (EDGE_START + EDGE_GAIN * self.held).min(EDGE_MAX);
+        let mut axis = |i: usize| {
+            self.owed[i] += f64::from(self.dir[i]) * speed * dt;
+            let whole = self.owed[i].trunc();
+            self.owed[i] -= whole;
+            whole as i32
+        };
+        (axis(0), axis(1))
+    }
+}
+
 /// Pans like the Python original: the canvas moves with the mouse, pixel for
 /// pixel, and stops when it stops.
 #[derive(Default)]
@@ -928,6 +988,49 @@ mod tests {
             let got = edge_push(&c.window, c.screen, c.mouse.0, c.mouse.1);
             assert_eq!(got, c.expected, "{}", c.name);
         }
+    }
+
+    #[test]
+    fn edge_scroll_runs_while_held_against_the_edge() {
+        let screen = Screen {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        };
+        let right = Window {
+            x: 1760,
+            y: 300,
+            w: 800,
+            h: 600,
+            ..Window::default()
+        };
+        let mut edge = EdgeScroll::default();
+        assert_eq!(
+            edge.step(&right, screen, [0, 0], 0.1),
+            (0, 0),
+            "not pushed yet"
+        );
+        let (first, _) = edge.step(&right, screen, [5, 0], 0.1);
+        assert!(first < 0, "the canvas goes left");
+        let (later, _) = edge.step(&right, screen, [0, 0], 0.1);
+        assert!(later < first, "goes on without the mouse, faster");
+        assert_eq!(
+            edge.step(&right, screen, [-3, 0], 0.1),
+            (0, 0),
+            "pulled away"
+        );
+        edge.step(&right, screen, [5, 0], 0.1);
+        let middle = Window {
+            x: 900,
+            ..right.clone()
+        };
+        assert_eq!(
+            edge.step(&middle, screen, [0, 0], 0.1),
+            (0, 0),
+            "off the edge"
+        );
+        assert!(!edge.active());
     }
 
     #[test]

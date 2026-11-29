@@ -16,15 +16,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Dragging only pushes the canvas at screen edges: no need for every screen frame.
-const DRAG_FRAME: Duration = Duration::from_millis(16);
 const MAX_FRAME: Duration = Duration::from_millis(50); // a stall must not jump
 const SETTLE: Duration = Duration::from_millis(200); // udev sets mode, group, ACL in steps
 /// How far right the real windows wait while the zoomed-out view shows: off
 /// screen but on their workspace, which a bar would otherwise see empty.
 const HIDE: i32 = 100_000;
-const HIDDEN_FILE: &str = "infinite-desktop-hidden"; // in $XDG_RUNTIME_DIR, by id
-const INVERT_FILE: &str = "infinite-desktop-state"; // in $XDG_RUNTIME_DIR
+const HIDDEN_FILE: &str = "infinite-desktop-hidden";
+const INVERT_FILE: &str = "infinite-desktop-state";
 
 /// What wakes the main thread: an input event, or a window opened on the
 /// canvas that the camera should glide to.
@@ -83,7 +81,11 @@ impl Mods {
     }
 
     fn active(&self) -> bool {
-        self.pan() || self.held(Modifier::Super) && self.btn && !self.held(Modifier::Ctrl)
+        self.pan()
+            || self.held(Modifier::Super)
+                && self.btn
+                && !self.held(Modifier::Ctrl)
+                && !self.held(Modifier::Alt)
     }
 }
 
@@ -129,8 +131,7 @@ pub fn run(speed: f64, pan: &[Modifier], gap: i32) -> io::Result<()> {
     }
 }
 
-/// Glides the canvas until window `id` is in the middle of the screen, or
-/// until a gesture starts or another window wants the camera.
+/// Glides the canvas to center window `id`, unless interrupted.
 fn glide_to(
     rx: &Receiver<Msg>,
     mods: &mut Mods,
@@ -169,7 +170,7 @@ fn glide_to(
         let dt = (Instant::now() - last).min(MAX_FRAME);
         last = Instant::now();
         let (dx, dy) = glide.step(dt.as_secs_f64());
-        let moves = shift(c, None, dx, dy)?;
+        let moves = shift(c, Some(&w.workspace), None, dx, dy)?;
         logged(c.send(&moves))?;
     }
     c.animate(Animation::Moves, true)
@@ -193,6 +194,7 @@ fn gesture(
     let (mut pan, mut raw, mut wheel) = ([0.0; 2], [0; 2], 0);
     let mut dragged = None;
     let mut camera = logic::Camera::default();
+    let mut edge = logic::EdgeScroll::default();
     let mut zoom: Option<Zoom> = None;
     let (mut ahead, mut tried) = (None::<Ahead>, false); // one try per zoom
     let mut target = 1.0; // the scale the zoom heads for
@@ -229,24 +231,20 @@ fn gesture(
                 continue;
             }
             // a fixed schedule, without catching up after a stall
-            Err(RecvTimeoutError::Timeout) => {
-                let period = if mods.pan() || camera.moving() || zoom.is_some() {
-                    frame
-                } else {
-                    DRAG_FRAME
-                };
-                next = (next + period).max(Instant::now());
-            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        next = (next + frame).max(Instant::now());
         let dt = (Instant::now() - last).min(MAX_FRAME);
         last = Instant::now();
+        // the pan and the push at the edge both move windows every frame
+        if !still {
+            c.animate(Animation::Moves, false)?;
+            still = true;
+        }
         let actions = if mods.pan() || camera.moving() || zoom.is_some() {
             dragged = None;
-            if !still {
-                c.animate(Animation::Moves, false)?;
-                still = true;
-            }
+            edge = logic::EdgeScroll::default();
             let (mut dx, mut dy) = camera.step(pan);
             let capturing = ahead.as_mut().is_some_and(Ahead::capturing);
             if capturing {
@@ -283,7 +281,7 @@ fn gesture(
                 last = Instant::now(); // the time spent opening is no step of the zoom
             }
             match &mut zoom {
-                None => shift(c, None, dx, dy)?,
+                None => shift(c, None, None, dx, dy)?,
                 // the hidden windows wait: they move once, when the view goes
                 Some(z) => {
                     if fitting {
@@ -293,13 +291,15 @@ fn gesture(
                     z.overlay.frame(z.scale, dx, dy)?;
                     z.moved = (z.moved.0 + dx, z.moved.1 + dy);
                     if z.scale == 1.0 {
-                        zoom.take().map_or(Ok(()), |z| z.close(c))?;
+                        if let Some(z) = zoom.take() {
+                            z.close(c)?;
+                        }
                         c.animate(Animation::Layers, true)?;
                     }
                     Vec::new()
                 }
             }
-        } else if raw == [0, 0] {
+        } else if raw == [0, 0] && !edge.active() {
             Vec::new() // dragging, but the mouse did not move
         } else {
             let focused = logged(c.focused_window())?.flatten();
@@ -308,11 +308,12 @@ fn gesture(
             }
             match focused {
                 Some(w) if Some(&w.id) == dragged.as_ref() => {
-                    let (dx, dy) = logic::edge_push(&w, c.screen()?, raw[0], raw[1]);
-                    shift(c, Some(&w.id), dx, dy)?
+                    let (dx, dy) = edge.step(&w, c.screen()?, raw, dt.as_secs_f64());
+                    shift(c, None, Some(&w.id), dx, dy)?
                 }
                 _ => {
                     dragged = None; // focus moved: the next frame drags the new window
+                    edge = logic::EdgeScroll::default();
                     Vec::new()
                 }
             }
@@ -331,7 +332,7 @@ fn gesture(
 
 /// The zoomed-out view of the floating windows of the active workspace, the
 /// focused one on top. The real windows hide under it, and come back when it
-/// goes, even when the gesture fails.
+/// goes, even when the gesture fails; the view itself goes in that same frame.
 struct Zoom {
     overlay: Overlay,
     scale: f64,
@@ -440,18 +441,11 @@ impl Ahead {
         }
     }
 
-    /// The view once made, with the windows and the focus, if the windows
-    /// are still those captured, only moved together by the pan meanwhile.
-    #[allow(clippy::type_complexity)]
-    fn ready(
-        mut self,
-        c: &mut dyn Compositor,
-    ) -> io::Result<Option<(Overlay, Vec<Window>, Option<String>)>> {
+    /// The view once made, if the windows are still those captured, only
+    /// moved together by the pan meanwhile.
+    fn ready(mut self, c: &mut dyn Compositor) -> io::Result<Option<Zoom>> {
         self.wait();
-        let made = self
-            .done
-            .take()
-            .unwrap_or_else(|| Err(io::Error::other("no capture")));
+        let made = self.done.take().expect("set by wait");
         // read once the windows away for the capture are back
         let (windows, focused, _) = scene(c)?;
         let mut overlay = match made {
@@ -471,9 +465,18 @@ impl Ahead {
                 && self.windows.iter().zip(&windows).all(|(a, b)| {
                     (&a.id, a.w, a.h, a.x + dx, a.y + dy) == (&b.id, b.w, b.h, b.x, b.y)
                 });
-        Ok(same.then(|| {
-            overlay.shift(dx, dy);
-            (overlay, windows, focused)
+        if !same {
+            return Ok(None);
+        }
+        overlay.shift(dx, dy);
+        Ok(Some(Zoom {
+            overlay,
+            scale: 1.0,
+            speed: 0.0,
+            fit: logic::fit(&windows, c.screen()?),
+            hidden: windows.into_iter().map(|w| w.id).collect(),
+            moved: (0, 0),
+            focused,
         }))
     }
 }
@@ -481,32 +484,27 @@ impl Ahead {
 impl Zoom {
     /// The view of `ahead` when still right, else one made now.
     fn open(c: &mut dyn Compositor, ahead: Option<Ahead>) -> io::Result<Zoom> {
-        let made = match ahead {
-            Some(ahead) => ahead.ready(c)?,
-            None => None,
-        };
-        let (overlay, windows, focused) = match made {
-            Some(made) => made,
+        let made = ahead.map(|a| a.ready(c)).transpose()?.flatten();
+        let mut zoom = match made {
+            Some(zoom) => zoom,
             None => Ahead::start(c)?
                 .ready(c)?
                 .ok_or_else(|| io::Error::other("the windows changed while captured"))?,
         };
-        let mut zoom = Zoom {
-            overlay,
-            scale: 1.0,
-            speed: 0.0,
-            hidden: Vec::new(),
-            moved: (0, 0),
-            focused,
-            fit: logic::fit(&windows, c.screen()?),
-        };
-        // before the move: a half hide is undone too
-        zoom.hidden = windows.into_iter().map(|w| w.id).collect();
         // a daemon killed meanwhile leaves them for the next one
         fs::write(runtime_path(HIDDEN_FILE)?, zoom.hidden.join("\n"))?;
         // back to back, for one frame: shown twice, translucent windows flicker
         zoom.overlay.show()?;
-        c.send(&hide(&zoom.hidden))?;
+        let hide: Vec<Action> = zoom
+            .hidden
+            .iter()
+            .map(|id| Action::MoveBy {
+                window: id.clone(),
+                dx: HIDE,
+                dy: 0,
+            })
+            .collect();
+        c.send(&hide)?;
         Ok(zoom)
     }
 
@@ -528,9 +526,6 @@ impl Drop for Zoom {
                 eprintln!("infinite-desktop: windows left hidden: {e}");
             }
         }
-        // the view goes right after, with its connection, in the frame the
-        // windows come back: waiting would show both, and translucent
-        // windows flicker
     }
 }
 
@@ -567,21 +562,11 @@ fn unhide(
     Ok(())
 }
 
-/// Moves `windows` right, away from the screen.
-fn hide(windows: &[String]) -> Vec<Action> {
-    windows
-        .iter()
-        .map(|id| Action::MoveBy {
-            window: id.clone(),
-            dx: HIDE,
-            dy: 0,
-        })
-        .collect()
-}
-
-/// Moves the floating windows of the active workspace, read afresh like the Python.
+/// Moves the floating windows of the active workspace, read afresh like the
+/// Python unless the caller just read it.
 fn shift(
     c: &mut dyn Compositor,
+    workspace: Option<&String>,
     except: Option<&String>,
     dx: i32,
     dy: i32,
@@ -589,7 +574,10 @@ fn shift(
     if (dx, dy) == (0, 0) {
         return Ok(Vec::new());
     }
-    let workspace = c.active_workspace()?;
+    let workspace = match workspace {
+        Some(w) => w.clone(),
+        None => c.active_workspace()?,
+    };
     let windows = c.windows()?;
     Ok(windows
         .into_iter()
@@ -642,9 +630,7 @@ fn logged<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-/// Floats each window opened tiled on a canvas onto a free spot, and asks
-/// the main thread to glide to it when it is on the active workspace.
-/// Listens again after 1 s, 2, 4… up to 30 s if the compositor goes away.
+/// Runs `follow_windows`, again after 1 s, 2, 4… up to 30 s if the compositor goes away.
 fn watch_windows(tx: &Sender<Msg>, gap: i32) {
     let mut wait = Duration::from_secs(1);
     loop {
@@ -656,6 +642,8 @@ fn watch_windows(tx: &Sender<Msg>, gap: i32) {
     }
 }
 
+/// Floats each window opened tiled on a canvas onto a free spot, and asks
+/// the main thread to glide to it when it is on the active workspace.
 fn follow_windows(tx: &Sender<Msg>, gap: i32, wait: &mut Duration) -> io::Result<()> {
     let mut watch = compositor::watch()?;
     let mut before = watch.next_windows()?; // already there: left alone
@@ -721,8 +709,11 @@ fn scanner(mut watch: File, tx: Sender<Msg>, mice: Mice) {
             match File::open(&path) {
                 Ok(file) => {
                     eprintln!("{}: {}", format!("{kind:?}").to_lowercase(), path.display());
-                    if let (Kind::Mouse, Ok(copy)) = (kind, file.try_clone()) {
-                        mice.lock().unwrap().insert(path.clone(), copy);
+                    if kind == Kind::Mouse {
+                        match file.try_clone() {
+                            Ok(copy) => drop(mice.lock().unwrap().insert(path.clone(), copy)),
+                            Err(e) => eprintln!("infinite-desktop: {}: {e}", path.display()),
+                        }
                     }
                     let tx = tx.clone();
                     readers.insert(path, thread::spawn(move || read(file, kind, tx)));
@@ -752,6 +743,7 @@ fn read(mut file: File, kind: Kind, tx: Sender<Msg>) {
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
