@@ -303,8 +303,6 @@ fn windows_from(views: &[View], workspace: &str) -> Vec<Window> {
             },
             app_id: v.app_id.clone(),
             title: v.title.clone(),
-            column: if v.floating { -1 } else { 0 },
-            row: 0,
             parent: identifier(v.parent),
             fullscreen: v.fullscreen,
             minimized: v.minimized,
@@ -532,7 +530,7 @@ mod tests {
         assert_eq!(ids, ["c", "a", "b", "d"]); // the one without an identifier left out
         let d = &windows[3];
         assert_eq!((d.parent.as_str(), d.workspace.as_str()), ("c", "1")); // omnipresent
-        assert_eq!((windows[2].column, windows[1].column), (0, -1));
+        assert_eq!((windows[2].floating, windows[1].floating), (false, true));
         assert_eq!(windows[0].parent, ""); // 0 is no parent, though a view's id
     }
 

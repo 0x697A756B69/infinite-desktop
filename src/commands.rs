@@ -46,7 +46,10 @@ pub fn toggle(gap: i32) -> io::Result<()> {
     let windows = conn.windows()?;
     let focused = conn.focused_window().unwrap_or(None).map(|w| w.id);
     let state = runtime_path(STATE_FILE)?;
-    let mut saved = logic::load_saved(fs::read_to_string(&state).ok().as_deref());
+    let mut saved: logic::Saved = fs::read_to_string(&state)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
     let before = saved.clone();
     let positions = saved.get(&workspace).cloned();
     let floating = windows
@@ -145,7 +148,7 @@ pub fn spread(gap: i32) -> io::Result<()> {
     };
     let focused = windows.swap_remove(i);
     let mut rng = clock_rng();
-    logic::shuffle(&mut windows, &mut rng);
+    rng.shuffle(&mut windows);
     let center = conn.screen()?.center();
     let mut actions = logic::spread(&focused, &windows, center, gap, &mut rng);
     actions.push(Action::Focus { window: focused.id });

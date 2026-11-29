@@ -34,7 +34,6 @@ struct NiriWindow {
 
 #[derive(Deserialize)]
 struct Layout {
-    pos_in_scrolling_layout: Option<(i32, i32)>, // column, row, from 1
     window_size: (i32, i32),
     tile_pos_in_workspace_view: Option<(f64, f64)>,
     window_offset_in_tile: (f64, f64),
@@ -233,7 +232,6 @@ fn windows_from(windows: Value) -> io::Result<(Vec<Window>, Offsets)> {
         let l = n.layout;
         let (x, y) = l.tile_pos_in_workspace_view.unwrap_or_default();
         let (dx, dy) = l.window_offset_in_tile;
-        let (column, row) = l.pos_in_scrolling_layout.unwrap_or_default();
         offsets.insert(id.clone(), (dx, dy));
         Window {
             id,
@@ -245,8 +243,6 @@ fn windows_from(windows: Value) -> io::Result<(Vec<Window>, Offsets)> {
             workspace: n.workspace_id.map(|w| w.to_string()).unwrap_or_default(),
             app_id: n.app_id.unwrap_or_default(),
             title: n.title.unwrap_or_default(),
-            column: column - 1,
-            row: row - 1,
             ..Window::default()
         }
     });
@@ -343,21 +339,21 @@ mod tests {
 
     #[test]
     fn windows_come_from_niri() {
-        let layout = |pos: Value, column: Value, offset| {
-            json!({"pos_in_scrolling_layout": column, "tile_size": [508.0, 708.0],
+        let layout = |pos: Value, offset| {
+            json!({"tile_size": [508.0, 708.0],
                    "window_size": [500, 700], "tile_pos_in_workspace_view": pos,
                    "window_offset_in_tile": [offset, offset]})
         };
         let windows = json!([
             {"id": 7, "title": "k1", "app_id": "kitty", "pid": 1, "workspace_id": 3,
              "is_focused": false, "is_floating": true, "is_urgent": false,
-             "layout": layout(json!([-3000.25, 100.75]), Value::Null, 4.0), "focus_timestamp": null},
+             "layout": layout(json!([-3000.25, 100.75]), 4.0), "focus_timestamp": null},
             {"id": 8, "title": "k2", "app_id": "kitty", "pid": 2, "workspace_id": 3,
              "is_focused": true, "is_floating": false, "is_urgent": false,
-             "layout": layout(json!([643.0, 16.0]), json!([2, 1]), 0.0), "focus_timestamp": null},
+             "layout": layout(json!([643.0, 16.0]), 0.0), "focus_timestamp": null},
             {"id": 9, "title": null, "app_id": null, "pid": null, "workspace_id": null,
              "is_focused": false, "is_floating": false, "is_urgent": false,
-             "layout": layout(Value::Null, Value::Null, 0.0), "focus_timestamp": null}
+             "layout": layout(Value::Null, 0.0), "focus_timestamp": null}
         ]);
         let (windows, offsets) = windows_from(windows).unwrap();
         let w = &windows[0];
@@ -369,18 +365,13 @@ mod tests {
             (w.id.as_str(), w.workspace.as_str(), w.app_id.as_str()),
             ("7", "3", "kitty")
         );
-        assert_eq!(w.column, -1);
         assert_eq!(offsets["7"], (4.0, 4.0));
-        assert_eq!(
-            (windows[1].column, windows[1].row, windows[1].floating),
-            (1, 0, false)
-        );
+        assert!(!windows[1].floating);
         let w = &windows[2];
         assert_eq!(
             (w.x, w.y, w.workspace.as_str(), w.title.as_str()),
             (0, 0, "", "")
         );
-        assert_eq!((w.column, w.row), (-1, -1));
     }
 
     #[test]

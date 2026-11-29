@@ -404,13 +404,13 @@ mod tests {
 
     #[test]
     fn next_windows_skips_other_events() {
-        let window = r#"{"id":"a","x":1,"y":2,"w":3,"h":4,"floating":false,"workspace":"DP-3:1","app_id":"kitty","title":"~","column":0,"row":0,"parent":"","fullscreen":false,"minimized":false}"#;
+        let window = r#"{"id":"a","x":1,"y":2,"w":3,"h":4,"floating":false,"workspace":"DP-3:1","app_id":"kitty","title":"~","parent":"","fullscreen":false,"minimized":false}"#;
         let (mut conn, _server) = pair(&format!(
             "{{\"ok\":null}}\n{{\"event\":\"submap\",\"data\":\"\"}}\n{{\"event\":\"windows\",\"data\":[{window}]}}\n"
         ));
         let windows = conn.next_windows().unwrap();
         assert_eq!(windows.len(), 1);
-        assert_eq!((windows[0].id.as_str(), windows[0].column), ("a", 0));
+        assert_eq!(windows[0].id, "a");
     }
 
     #[test]
@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn state_parses_umbriel_json() {
-        let window = r#"{"active":true,"app_id":"vesktop","column":-1,"row":-1,"parent":"","fullscreen":false,"minimized":false,"floating":true,"focused":true,"h":1401,"id":"60be","output":"DP-3","pid":1830,"title":"Discord","w":1270,"workspace":"DP-3:1","x":645,"y":20}"#;
+        let window = r#"{"active":true,"app_id":"vesktop","parent":"","fullscreen":false,"minimized":false,"floating":true,"focused":true,"h":1401,"id":"60be","output":"DP-3","pid":1830,"title":"Discord","w":1270,"workspace":"DP-3:1","x":645,"y":20}"#;
         let outputs = r#"{"ok":[{"focused":false,"position":{"x":2560,"y":0},"logical_size":{"height":1080,"width":1920},"usable_area":{"height":1080,"width":1920,"x":2560,"y":0}},{"focused":true,"name":"DP-3","position":{"x":0,"y":0},"logical_size":{"height":1440,"width":2560},"usable_area":{"height":1413,"width":2560,"x":0,"y":27}}]}"#;
         let workspaces = r#"{"ok":[{"focused":false,"id":"DP-3:2"},{"active":true,"focused":true,"id":"DP-3:1","layout":"scrolling"}]}"#;
         let (mut conn, _server) = pair(&format!("{{\"ok\":[{window}]}}\n{{\"ok\":{window}}}\n{{\"ok\":null}}\n{outputs}\n{workspaces}\n"));
@@ -438,8 +438,6 @@ mod tests {
             workspace: "DP-3:1".into(),
             app_id: "vesktop".into(),
             title: "Discord".into(),
-            column: -1,
-            row: -1,
             ..Window::default()
         };
         assert_eq!(conn.windows().unwrap(), vec![expected.clone()]);

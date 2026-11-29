@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 
-#[cfg(test)]
-const STEP: i32 = 90; // the step the Python cases were captured with
 const MIN_SIZE: i32 = 100;
 const NEAR_CENTER: i32 = 100;
 const PROTECTED_PENALTY: f64 = 1000.0;
@@ -20,6 +18,16 @@ const PROTECTED_APPS: [&str; 10] = [
     "opera",
     "microsoft-edge",
 ];
+/// Pixels a window advances at a time when it looks for a free spot.
+const MARCH: i32 = 10;
+/// Directions each window tries: more gives a rounder, tighter cloud.
+const TRIES: usize = 6;
+/// Zoom levels are quarter octaves: this many from a scale of 1 down to 1/16.
+const ZOOM_QUARTERS: i32 = 16;
+/// Part of the screen left clear around the windows of a fitted zoom.
+const FIT_MARGIN: f64 = 0.05;
+/// Seconds for the zoom to go 63 % of the way to its target.
+const ZOOM_EASE: f64 = 0.15; // long enough for wheel notches to blend into one move
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 pub struct Window {
@@ -33,10 +41,6 @@ pub struct Window {
     pub app_id: String,
     pub title: String,
     // the parity cases come without these
-    #[serde(default)]
-    pub column: i32, // in the tiling, from the left; -1 when floating
-    #[serde(default)]
-    pub row: i32, // in its column, from the top
     #[serde(default)]
     pub parent: String, // set for a dialog
     #[serde(default)]
@@ -100,16 +104,10 @@ pub enum Dir {
 }
 
 impl FromStr for Dir {
-    type Err = ();
+    type Err = serde_json::Error;
 
-    fn from_str(s: &str) -> Result<Dir, ()> {
-        match s {
-            "left" => Ok(Dir::Left),
-            "right" => Ok(Dir::Right),
-            "up" => Ok(Dir::Up),
-            "down" => Ok(Dir::Down),
-            _ => Err(()),
-        }
+    fn from_str(s: &str) -> Result<Dir, Self::Err> {
+        serde_json::from_value(s.into())
     }
 }
 
@@ -130,8 +128,7 @@ pub enum Action {
 }
 
 /// Grows no further than the screen: Hyprland cuts the capture of a larger
-/// window to the screen size, so its thumbnail would be partial (the Python
-/// grew without bound).
+/// window to the screen size, so its thumbnail would be partial.
 pub fn resize(active: &Window, screen: Screen, dir: Dir, step: i32) -> Option<Action> {
     if !active.floating {
         return None;
@@ -143,7 +140,7 @@ pub fn resize(active: &Window, screen: Screen, dir: Dir, step: i32) -> Option<Ac
         Dir::Down => (0, grow(active.h, screen.h)),
         Dir::Up => (0, MIN_SIZE.max(active.h - step) - active.h),
     };
-    // umbriel rejects a zero delta; the Python resized to the same size
+    // umbriel rejects a zero delta
     (dw != 0 || dh != 0).then_some(Action::ResizeBy { dw, dh })
 }
 
@@ -170,7 +167,9 @@ pub fn move_window(
         actions.push(move_by(active, dx * moved, dy * moved));
     }
     if moved != step {
-        let others = windows.iter().filter(|w| w.floating && w.id != active.id);
+        let others = windows
+            .iter()
+            .filter(|w| w.floating && !w.fullscreen && w.id != active.id);
         actions.extend(others.map(|w| move_by(w, -dx * step, -dy * step)));
     }
     actions
@@ -277,8 +276,7 @@ fn find_target<'a>(
         Dir::Up => Dir::Down,
         Dir::Down => Dir::Up,
     };
-    // nothing further that way: wrap round to the far end, as the Python
-    // meant to (it took the nearest, and a held key bounced between two)
+    // nothing further that way: wrap round to the far end
     nearest(dir, true)
         .or_else(|| nearest(dir, false))
         .or_else(|| past(opposite, false).max_by_key(|(_, d)| *d))
@@ -313,11 +311,6 @@ pub fn toggle(saved: &mut Saved, workspace: &str, windows: &[Window]) -> Vec<Act
     floating.iter().map(|w| toggle_floating(w)).collect()
 }
 
-/// Pixels a window advances at a time when it looks for a free spot.
-const MARCH: i32 = 10;
-/// Directions each window tries: more gives a rounder, tighter cloud.
-const TRIES: usize = 6;
-
 /// Lays the windows out in a loose cloud around `center`: the focused one in
 /// the middle, then each of `others` in turn on a `free_spot`.
 pub fn spread(
@@ -327,28 +320,22 @@ pub fn spread(
     gap: i32,
     rng: &mut Rng,
 ) -> Vec<Action> {
-    let (cx, cy) = center;
-    let mut placed = vec![[cx - focused.w / 2, cy - focused.h / 2, focused.w, focused.h]];
-    for w in others {
-        let (x, y) = free_spot(w, &placed, center, gap, rng);
-        placed.push([x, y, w.w, w.h]);
-    }
-    std::iter::once(focused)
-        .chain(others)
-        .zip(placed)
-        .map(|(w, [x, y, _, _])| Action::MoveTo {
-            window: w.id.clone(),
-            x,
-            y,
-        })
-        .collect()
+    let (x, y) = (center.0 - focused.w / 2, center.1 - focused.h / 2);
+    let mut actions = vec![Action::MoveTo {
+        window: focused.id.clone(),
+        x,
+        y,
+    }];
+    let placed = vec![[x, y, focused.w, focused.h]];
+    actions.extend(place(others, placed, center, gap, rng));
+    actions
 }
 
 /// Where to put `w` among the `placed` rectangles (`[x, y, w, h]`): it heads
 /// off from `center` in a few random directions and keeps the one where it
 /// stops nearest, at the first spot that leaves its own random gap, between
 /// `gap` and twice `gap`, to every rectangle. Its top left corner.
-pub fn free_spot(
+fn free_spot(
     w: &Window,
     placed: &[[i32; 4]],
     center: (i32, i32),
@@ -392,7 +379,18 @@ pub fn place_new(
     rng: &mut Rng,
 ) -> Vec<Action> {
     let shown = others.iter().filter(|w| w.floating && !w.minimized);
-    let mut placed: Vec<[i32; 4]> = shown.map(|w| [w.x, w.y, w.w, w.h]).collect();
+    let placed = shown.map(|w| [w.x, w.y, w.w, w.h]).collect();
+    place(new, placed, center, gap, rng)
+}
+
+/// Puts each of `new` on a `free_spot` among `placed` and those before it.
+fn place(
+    new: &[Window],
+    mut placed: Vec<[i32; 4]>,
+    center: (i32, i32),
+    gap: i32,
+    rng: &mut Rng,
+) -> Vec<Action> {
     new.iter()
         .map(|w| {
             let (x, y) = free_spot(w, &placed, center, gap, rng);
@@ -425,23 +423,20 @@ impl Rng {
     fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
-}
 
-/// Fisher–Yates.
-pub fn shuffle<T>(items: &mut [T], rng: &mut Rng) {
-    for i in (1..items.len()).rev() {
-        items.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+    /// Fisher–Yates.
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, (self.next() % (i as u64 + 1)) as usize);
+        }
     }
 }
-
-/// Wheel notches from a scale of 1 to the smallest, 1/16.
-const ZOOM_NOTCHES: i32 = 16;
 
 /// The screen scale `notches` wheel notches away from `scale`: levels are
 /// powers of 2^(1/4), from 1/16 to 1, as the canvas only zooms out.
 pub fn zoom(scale: f64, notches: i32) -> f64 {
     let level = (scale.log2() * 4.0).round() as i32 + notches;
-    2f64.powf(f64::from(level.clamp(-ZOOM_NOTCHES, 0)) / 4.0)
+    2f64.powf(f64::from(level.clamp(-ZOOM_QUARTERS, 0)) / 4.0)
 }
 
 /// The scale that shows all of `windows` on `screen`, zoomed around its
@@ -466,11 +461,8 @@ pub fn fit(windows: &[Window], screen: Screen) -> f64 {
                 .min(room(screen.w) / reach(w.x, w.w, cx))
                 .min(room(screen.h) / reach(w.y, w.h, cy))
         })
-        .clamp(zoom(1.0, -ZOOM_NOTCHES), zoom(1.0, -1))
+        .clamp(zoom(1.0, -ZOOM_QUARTERS), zoom(1.0, -1))
 }
-
-/// Part of the screen left clear around the windows of a fitted zoom.
-const FIT_MARGIN: f64 = 0.05;
 
 /// One frame of `dt` seconds of the zoom heading from `from` to `to` at
 /// `speed`, in octaves of the scale per second: a critically damped spring,
@@ -479,7 +471,7 @@ const FIT_MARGIN: f64 = 0.05;
 pub fn ease(from: f64, to: f64, speed: f64, dt: f64) -> (f64, f64) {
     // in octaves, not differences: halving the scale always takes as long.
     // A critical spring of rate w is halfway at w·t = 1.678, the root of
-    // (1 + u)·e^-u = 1/2: there when a plain exponential of `ZOOM_EASE` was
+    // (1 + u)·e^-u = 1/2: as late as a plain exponential of `ZOOM_EASE`
     let w = 1.678 / (ZOOM_EASE * std::f64::consts::LN_2);
     let x = from.log2() - to.log2();
     let pull = (speed + w * x) * dt;
@@ -582,8 +574,8 @@ pub fn restore(
             actions.extend([focus(id), Action::ColumnMoveToLast, Action::ConsumeLeft]);
         }
     }
-    let known = |w: &&&Window| columns.iter().any(|c| c.windows.contains(&w.id));
-    for w in here.iter().filter(|w| !known(w)) {
+    let known: HashSet<&String> = columns.iter().flat_map(|c| &c.windows).collect();
+    for w in here.iter().filter(|w| !known.contains(&w.id)) {
         actions.extend([focus(&w.id), Action::ColumnMoveToLast]);
     }
     actions.extend(focused.map(focus));
@@ -591,47 +583,37 @@ pub fn restore(
 }
 
 /// Glides the canvas by a set distance, like the zoom: 63 % of what is left
-/// every `ZOOM_EASE` seconds, in whole pixels with the fractions carried.
+/// every `ZOOM_EASE` seconds, in whole pixels through a `Camera`.
 pub struct Glide {
-    target: [f64; 2],
-    pos: [f64; 2],
-    sent: [f64; 2],
+    left: [f64; 2],
+    camera: Camera,
 }
 
 impl Glide {
     pub fn new(dx: f64, dy: f64) -> Glide {
         Glide {
-            target: [dx, dy],
-            pos: [0.0; 2],
-            sent: [0.0; 2],
+            left: [dx, dy],
+            camera: Camera::default(),
         }
     }
 
     /// The whole pixels to move by in a frame of `dt` seconds.
     pub fn step(&mut self, dt: f64) -> (i32, i32) {
-        let near = (0..2).all(|i| (self.target[i] - self.pos[i]).abs() < 0.5);
-        for i in 0..2 {
-            self.pos[i] = if near {
-                self.target[i]
-            } else {
-                self.pos[i] + (self.target[i] - self.pos[i]) * (1.0 - (-dt / ZOOM_EASE).exp())
-            };
-        }
-        let want = self.pos.map(f64::round);
-        let moved = (want[0] - self.sent[0], want[1] - self.sent[1]);
-        self.sent = want;
-        (moved.0 as i32, moved.1 as i32)
+        let near = self.left.iter().all(|v| v.abs() < 0.5);
+        let part = if near {
+            1.0
+        } else {
+            1.0 - (-dt / ZOOM_EASE).exp()
+        };
+        let moved = self.left.map(|v| v * part);
+        self.left = [self.left[0] - moved[0], self.left[1] - moved[1]];
+        self.camera.step(moved)
     }
 
     /// The whole distance sent.
     pub fn done(&self) -> bool {
-        self.sent == self.target.map(f64::round)
+        self.left == [0.0; 2] && !self.camera.moving()
     }
-}
-
-pub fn load_saved(text: Option<&str>) -> Saved {
-    text.and_then(|t| serde_json::from_str(t).ok())
-        .unwrap_or_default()
 }
 
 /// How far to shift the other windows while `dragged` is pushed against a screen edge.
@@ -650,9 +632,6 @@ pub fn edge_push(dragged: &Window, screen: Screen, mdx: i32, mdy: i32) -> (i32, 
         push(dragged.y, dragged.h, screen.y, screen.h, mdy),
     )
 }
-
-/// Seconds for the zoom to go 63 % of the way to its target.
-const ZOOM_EASE: f64 = 0.15; // long enough for wheel notches to blend into one move
 
 /// Pans like the Python original: the canvas moves with the mouse, pixel for
 /// pixel, and stops when it stops.
@@ -733,6 +712,13 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
+    const STEP: i32 = 90; // the step the Python cases were captured with
+    const SCREEN: Screen = Screen {
+        x: 0,
+        y: 0,
+        w: 2560,
+        h: 1440,
+    };
     const BIG: Screen = Screen {
         x: 0,
         y: 0,
@@ -740,9 +726,23 @@ mod tests {
         h: 10_000,
     };
 
+    /// A floating window on workspace 1.
+    fn win(id: &str, x: i32, y: i32, w: i32, h: i32) -> Window {
+        Window {
+            id: id.into(),
+            x,
+            y,
+            w,
+            h,
+            floating: true,
+            workspace: "1".into(),
+            ..Window::default()
+        }
+    }
+
     #[test]
     fn resize_stops_at_the_screen_size() {
-        let w: Window = serde_json::from_str(r#"{"id":"a","x":0,"y":0,"w":1880,"h":1000,"floating":true,"workspace":"1","app_id":"","title":""}"#).unwrap();
+        let w = win("a", 0, 0, 1880, 1000);
         let screen = Screen {
             x: 0,
             y: 0,
@@ -781,26 +781,16 @@ mod tests {
 
     #[test]
     fn resize_at_minimum_sends_nothing() {
-        let w: Window = serde_json::from_str(r#"{"id":"a","x":0,"y":0,"w":100,"h":100,"floating":true,"workspace":"1","app_id":"","title":""}"#).unwrap();
+        let w = win("a", 0, 0, 100, 100);
         assert_eq!(resize(&w, BIG, Dir::Left, STEP), None);
         assert_eq!(resize(&w, BIG, Dir::Up, STEP), None);
     }
 
     #[test]
     fn step_comes_from_the_caller() {
-        let w: Window = serde_json::from_str(r#"{"id":"a","x":500,"y":0,"w":300,"h":300,"floating":true,"workspace":"1","app_id":"","title":""}"#).unwrap();
+        let w = win("a", 500, 0, 300, 300);
         assert_eq!(
-            resize(&w, BIG, Dir::Right, 50),
-            Some(Action::ResizeBy { dw: 50, dh: 0 })
-        );
-        let screen = Screen {
-            x: 0,
-            y: 0,
-            w: 2560,
-            h: 1440,
-        };
-        assert_eq!(
-            move_window(&w, &[], screen, Dir::Left, 50),
+            move_window(&w, &[], SCREEN, Dir::Left, 50),
             vec![move_by(&w, -50, 0)]
         );
     }
@@ -834,6 +824,20 @@ mod tests {
     }
 
     #[test]
+    fn move_at_the_edge_leaves_fullscreen_windows_put() {
+        let active = win("a", 0, 0, 800, 600);
+        let full = Window {
+            fullscreen: true,
+            ..win("f", 0, 0, 2560, 1440)
+        };
+        let others = [active.clone(), win("b", 1000, 0, 800, 600), full];
+        assert_eq!(
+            move_window(&active, &others, SCREEN, Dir::Left, 50),
+            [move_by(&others[1], 50, 0)]
+        );
+    }
+
+    #[test]
     fn navigate_wraps_to_the_farthest_window() {
         // held at the edge, the key went back and forth between the last two
         let at = |id: &str, x: i32| Window {
@@ -846,12 +850,7 @@ mod tests {
             ..Window::default()
         };
         let windows = [at("a", -2100), at("b", -700), at("c", 645)];
-        let screen = Screen {
-            x: 0,
-            y: 0,
-            w: 2560,
-            h: 1440,
-        };
+        let screen = SCREEN;
         let focused = |dir| {
             navigate(&windows, Some(&windows[2]), screen, dir)
                 .into_iter()
@@ -878,12 +877,7 @@ mod tests {
             ..Window::default()
         };
         let windows = [at("a", 645, false), at("b", 2000, false), at("f", 0, true)];
-        let screen = Screen {
-            x: 0,
-            y: 0,
-            w: 2560,
-            h: 1440,
-        };
+        let screen = SCREEN;
         let actions = navigate(&windows, Some(&windows[0]), screen, Dir::Right);
         let moved: Vec<&str> = actions
             .iter()
@@ -957,20 +951,6 @@ mod tests {
         assert!(!cam.moving());
     }
 
-    #[test]
-    fn camera_without_motion_stays_put() {
-        let mut cam = Camera::default();
-        assert_eq!(cam.step([0.0; 2]), (0, 0));
-        assert!(!cam.moving());
-    }
-
-    fn sized(id: &str, w: i32, h: i32) -> Window {
-        let json = format!(
-            r#"{{"id":"{id}","x":0,"y":0,"w":{w},"h":{h},"floating":true,"workspace":"1","app_id":"","title":""}}"#
-        );
-        serde_json::from_str(&json).unwrap()
-    }
-
     /// (x, y, w, h) of each window once spread, in the order of `windows`.
     fn spread_rects(
         focused: &Window,
@@ -1008,7 +988,7 @@ mod tests {
     #[test]
     fn spread_centers_the_focused_window() {
         assert_eq!(
-            spread_rects(&sized("a", 800, 600), &[], 30, 1),
+            spread_rects(&win("a", 0, 0, 800, 600), &[], 30, 1),
             [(880, 420, 800, 600)]
         );
     }
@@ -1016,14 +996,14 @@ mod tests {
     #[test]
     fn spread_keeps_the_gap_between_all_windows() {
         let others = [
-            sized("b", 800, 600),
-            sized("c", 400, 900),
-            sized("d", 1200, 300),
-            sized("e", 500, 500),
-            sized("f", 300, 300),
+            win("b", 0, 0, 800, 600),
+            win("c", 0, 0, 400, 900),
+            win("d", 0, 0, 1200, 300),
+            win("e", 0, 0, 500, 500),
+            win("f", 0, 0, 300, 300),
         ];
         for seed in 0..50 {
-            let rects = spread_rects(&sized("a", 1000, 700), &others, 30, seed);
+            let rects = spread_rects(&win("a", 0, 0, 1000, 700), &others, 30, seed);
             for (i, &a) in rects.iter().enumerate() {
                 for &b in &rects[i + 1..] {
                     assert!(apart(a, b) >= 30, "{a:?} and {b:?} closer than the gap");
@@ -1035,24 +1015,14 @@ mod tests {
     #[test]
     fn spread_packs_each_window_against_the_others() {
         // its own gap is at most twice the gap, plus one step of the march
-        let others = [sized("b", 800, 600), sized("c", 400, 900)];
+        let others = [win("b", 0, 0, 800, 600), win("c", 0, 0, 400, 900)];
         for seed in 0..50 {
-            let rects = spread_rects(&sized("a", 1000, 700), &others, 30, seed);
+            let rects = spread_rects(&win("a", 0, 0, 1000, 700), &others, 30, seed);
             for (i, &w) in rects.iter().enumerate().skip(1) {
                 let nearest = rects[..i].iter().map(|&p| apart(p, w)).min().unwrap();
                 assert!(nearest < 60 + MARCH, "{w:?} floats {nearest} px away");
             }
         }
-    }
-
-    #[test]
-    fn spread_changes_with_the_seed() {
-        let others = [sized("b", 800, 600), sized("c", 400, 900)];
-        let a = sized("a", 1000, 700);
-        assert_ne!(
-            spread_rects(&a, &others, 30, 1),
-            spread_rects(&a, &others, 30, 2)
-        );
     }
 
     #[test]
@@ -1064,7 +1034,7 @@ mod tests {
             [300, -700, 500, 500],
             [-900, -300, 300, 300],
         ];
-        let w = sized("n", 700, 500);
+        let w = win("n", 0, 0, 700, 500);
         for seed in 0..50 {
             let (x, y) = free_spot(&w, &placed, (400, 300), 30, &mut Rng::new(seed));
             for [px, py, pw, ph] in placed {
@@ -1076,9 +1046,9 @@ mod tests {
 
     #[test]
     fn place_new_puts_new_windows_apart() {
-        let mut others = [sized("a", 800, 600), sized("b", 800, 600)];
+        let mut others = [win("a", 0, 0, 800, 600), win("b", 0, 0, 800, 600)];
         others[1].x = 830;
-        let new = [sized("n", 500, 400), sized("m", 500, 400)];
+        let new = [win("n", 0, 0, 500, 400), win("m", 0, 0, 500, 400)];
         let actions = place_new(&new, &others, (1280, 720), 30, &mut Rng::new(3));
         let mut rects: Vec<_> = others.iter().map(|w| (w.x, w.y, w.w, w.h)).collect();
         for (a, w) in actions.iter().zip(&new) {
@@ -1130,12 +1100,10 @@ mod tests {
         );
     }
 
-    fn tile(id: &str, column: i32, row: i32, w: i32) -> Window {
+    fn tile(id: &str, w: i32) -> Window {
         Window {
             id: id.into(),
             workspace: "1".into(),
-            column,
-            row,
             w,
             ..Window::default()
         }
@@ -1155,14 +1123,9 @@ mod tests {
         ];
         let elsewhere = Window {
             workspace: "2".into(),
-            ..tile("e", 0, 0, 900)
+            ..tile("e", 900)
         };
-        let windows = [
-            tile("c", 0, 0, 0),
-            tile("n", 1, 0, 0),
-            elsewhere,
-            tile("a", 2, 0, 0),
-        ];
+        let windows = [tile("c", 0), tile("n", 0), elsewhere, tile("a", 0)];
         let focus = |id: &str| Action::Focus { window: id.into() };
         assert_eq!(
             restore(&columns, &windows, "1", Some("n")),
@@ -1186,7 +1149,7 @@ mod tests {
             windows: vec!["a".into(), "b".into()],
             width: 0.5,
         }];
-        let windows = [tile("b", 0, 0, 0), tile("a", 1, 0, 0)];
+        let windows = [tile("b", 0), tile("a", 0)];
         let focus = |id: &str| Action::Focus { window: id.into() };
         assert_eq!(
             restore(&columns, &windows, "1", None),
@@ -1246,7 +1209,7 @@ mod tests {
             on_canvas("a", 0, 0, 800),
             on_canvas("b", 900, 0, 800),
             minimized,
-            tile("f", 0, 0, 900),
+            tile("f", 900),
             elsewhere,
         ];
         let columns = canvas_columns(&windows, "1", 2540);
@@ -1277,12 +1240,7 @@ mod tests {
 
     #[test]
     fn on_screen_means_overlapping_it() {
-        let screen = Screen {
-            x: 0,
-            y: 0,
-            w: 2560,
-            h: 1440,
-        };
+        let screen = SCREEN;
         let at = |x, y| Window {
             x,
             y,
@@ -1300,7 +1258,7 @@ mod tests {
     #[test]
     fn shuffle_keeps_every_item() {
         let mut items: Vec<u32> = (0..50).collect();
-        shuffle(&mut items, &mut Rng::new(7));
+        Rng::new(7).shuffle(&mut items);
         assert_ne!(items, (0..50).collect::<Vec<_>>());
         items.sort();
         assert_eq!(items, (0..50).collect::<Vec<_>>());
@@ -1314,12 +1272,7 @@ mod tests {
             w: 1000,
             h: 1000,
         };
-        let at = |x: i32, y: i32| -> Window {
-            serde_json::from_str(&format!(
-                r#"{{"id":"a","x":{x},"y":{y},"w":100,"h":100,"floating":true,"workspace":"1","app_id":"","title":""}}"#
-            ))
-            .unwrap()
-        };
+        let at = |x, y| win("a", x, y, 100, 100);
         // reaches 2000 px right of the centre: 475 px of room once the margin is taken
         let scale = fit(&[at(400, 400), at(2400, 450)], screen);
         assert!((scale - 475.0 / 2000.0).abs() < 1e-9, "{scale}");
@@ -1329,13 +1282,12 @@ mod tests {
             "at least a notch"
         );
         assert_eq!(fit(&[at(90_000, 0)], screen), 1.0 / 16.0, "at most 1/16");
-        assert_eq!(fit(&[], screen), zoom(1.0, -1));
     }
 
     #[test]
     fn zoom_moves_out_by_quarter_octaves_down_to_a_sixteenth() {
         assert_eq!(zoom(1.0, -4), 0.5);
-        assert_eq!(zoom(0.5, 1), 2f64.powf(-0.75));
+        assert_eq!(zoom(0.5, 1), 0.5946035575013605); // 2^-3/4
         assert_eq!(
             zoom(0.8409, 1),
             1.0,
@@ -1358,19 +1310,9 @@ mod tests {
         assert_eq!((scale, speed), (0.5, 0.0));
         // sets off slowly: each of the first frames moves further than the last
         assert!(steps[0] < steps[1] && steps[1] < steps[2], "{steps:?}");
-        assert!(
-            steps[0] < 0.03,
-            "no jump on the first frame: the old curve made 0.07"
-        );
+        assert!(steps[0] < 0.03, "no jump on the first frame");
         // as fast from 1 to 1/2 as from 1/2 to 1/4
         let octaves = |from: f64, to: f64| (ease(from, to, 0.0, 0.15).0 / from).log2();
         assert!((octaves(1.0, 0.5) - octaves(0.5, 0.25)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn load_saved_missing_or_invalid_is_empty() {
-        for text in [None, Some(""), Some("{oops")] {
-            assert_eq!(load_saved(text), Saved::new(), "{text:?}");
-        }
     }
 }

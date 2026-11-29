@@ -25,7 +25,7 @@ fn main() -> ExitCode {
         ["spread"] => config::load().and_then(|c| commands::spread(c.gap)),
         [cmd @ ("navigate" | "move" | "move-tiled" | "resize"), dir] => match dir.parse() {
             Ok(dir) => config::load().and_then(|c| commands::with_dir(cmd, dir, c.step)),
-            Err(()) => return usage(),
+            Err(_) => return usage(),
         },
         _ => return usage(),
     };
