@@ -85,8 +85,7 @@ impl Conn {
     }
 
     fn connect() -> io::Result<UnixStream> {
-        let path = env::var_os("MANGO_INSTANCE_SIGNATURE")
-            .ok_or_else(|| io::Error::other("MANGO_INSTANCE_SIGNATURE is not set"))?;
+        let path = super::env_var("MANGO_INSTANCE_SIGNATURE")?;
         UnixStream::connect(path)
     }
 

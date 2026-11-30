@@ -46,8 +46,7 @@ impl Conn {
     }
 
     fn connect() -> io::Result<BufReader<UnixStream>> {
-        let path =
-            env::var_os("NIRI_SOCKET").ok_or_else(|| io::Error::other("NIRI_SOCKET is not set"))?;
+        let path = super::env_var("NIRI_SOCKET")?;
         Ok(BufReader::new(UnixStream::connect(path)?))
     }
 

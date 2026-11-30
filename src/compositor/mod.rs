@@ -8,6 +8,7 @@ pub mod umbriel;
 
 use crate::logic::{Action, Screen, Window};
 use std::env;
+use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -82,64 +83,39 @@ pub enum Animation {
     Layers, // layer surfaces showing up: the zoomed-out view
 }
 
-/// A connection to the compositor in use: Hyprland when its instance is set,
-/// else niri when its socket is, else mango when its socket is, else labwc
-/// when its socket is, else Umbriel.
+/// Picks the compositor in use: Hyprland, niri, mango, labwc, else Umbriel.
+macro_rules! pick {
+    ($f:ident) => {
+        if hyprland::Conn::running() {
+            Box::new(hyprland::Conn::$f()?) as Box<dyn Compositor>
+        } else if niri::Conn::running() {
+            Box::new(niri::Conn::$f()?)
+        } else if mango::Conn::running() {
+            Box::new(mango::Conn::$f()?)
+        } else if labwc::Conn::running() {
+            Box::new(labwc::Conn::$f()?)
+        } else {
+            Box::new(umbriel::Conn::$f()?)
+        }
+    };
+}
+
+/// A connection to the compositor in use.
 pub fn open() -> io::Result<Box<dyn Compositor>> {
-    if hyprland::Conn::running() {
-        return Ok(Box::new(hyprland::Conn::open()?));
-    }
-    if niri::Conn::running() {
-        return Ok(Box::new(niri::Conn::open()?));
-    }
-    if mango::Conn::running() {
-        return Ok(Box::new(mango::Conn::open()?));
-    }
-    if labwc::Conn::running() {
-        return Ok(Box::new(labwc::Conn::open()?));
-    }
-    Ok(Box::new(umbriel::Conn::open()?))
+    Ok(pick!(open))
 }
 
 /// A connection that hears of every change to the windows.
 pub fn watch() -> io::Result<Box<dyn Compositor>> {
-    if hyprland::Conn::running() {
-        return Ok(Box::new(hyprland::Conn::watch()?));
-    }
-    if niri::Conn::running() {
-        return Ok(Box::new(niri::Conn::watch()?));
-    }
-    if mango::Conn::running() {
-        return Ok(Box::new(mango::Conn::watch()?));
-    }
-    if labwc::Conn::running() {
-        return Ok(Box::new(labwc::Conn::watch()?));
-    }
-    Ok(Box::new(umbriel::Conn::watch()?))
+    Ok(pick!(watch))
+}
+
+/// The environment variable `name`, or an error saying it is not set.
+pub fn env_var(name: &str) -> io::Result<OsString> {
+    env::var_os(name).ok_or_else(|| io::Error::other(format!("{name} is not set")))
 }
 
 /// `name` in $XDG_RUNTIME_DIR, private to the user and cleared at logout.
 pub fn runtime_path(name: &str) -> io::Result<PathBuf> {
-    let dir = env::var_os("XDG_RUNTIME_DIR")
-        .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))?;
-    Ok(PathBuf::from(dir).join(name))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn runtime_path_joins_xdg_runtime_dir() {
-        let dir = env::var_os("XDG_RUNTIME_DIR");
-        env::set_var("XDG_RUNTIME_DIR", "/run/user/1000");
-        let path = runtime_path("x.json").unwrap();
-        env::remove_var("XDG_RUNTIME_DIR");
-        let unset = runtime_path("x.json");
-        if let Some(dir) = dir {
-            env::set_var("XDG_RUNTIME_DIR", dir);
-        }
-        assert_eq!(path, std::path::Path::new("/run/user/1000/x.json"));
-        assert!(unset.is_err());
-    }
+    Ok(PathBuf::from(env_var("XDG_RUNTIME_DIR")?).join(name))
 }

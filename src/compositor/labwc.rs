@@ -90,8 +90,7 @@ impl Conn {
     }
 
     fn connect() -> io::Result<UnixStream> {
-        let path =
-            env::var_os("LABWC_SOCK").ok_or_else(|| io::Error::other("LABWC_SOCK is not set"))?;
+        let path = super::env_var("LABWC_SOCK")?;
         UnixStream::connect(path)
     }
 

@@ -74,9 +74,8 @@ impl Conn {
         let path = match env::var_os("UMBRIEL_SOCKET") {
             Some(path) => PathBuf::from(path),
             None => {
-                let display = env::var("WAYLAND_DISPLAY")
-                    .map_err(|_| io::Error::other("WAYLAND_DISPLAY is not set"))?;
-                runtime_path(&format!("umbriel-{display}.sock"))?
+                let display = super::env_var("WAYLAND_DISPLAY")?;
+                runtime_path(&format!("umbriel-{}.sock", display.to_string_lossy()))?
             }
         };
         let mut conn = Conn::from_stream(UnixStream::connect(&path)?)?;

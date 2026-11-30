@@ -69,8 +69,7 @@ impl Conn {
     }
 
     pub fn open() -> io::Result<Conn> {
-        let signature = env::var("HYPRLAND_INSTANCE_SIGNATURE")
-            .map_err(|_| io::Error::other("HYPRLAND_INSTANCE_SIGNATURE is not set"))?;
+        let signature = super::env_var("HYPRLAND_INSTANCE_SIGNATURE")?;
         Ok(Conn {
             sockets: super::runtime_path("hypr")?.join(signature),
             events: None,
