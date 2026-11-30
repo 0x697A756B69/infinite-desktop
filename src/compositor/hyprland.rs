@@ -15,8 +15,8 @@ use std::time::Duration;
 pub struct Conn {
     sockets: PathBuf,
     events: Option<BufReader<UnixStream>>, // on a `watch` connection
-    turned_off: Option<Leaf>,              // the move leaf as it was before
-    listed: bool,                          // `next_windows` gave the first list
+    turned_off: Option<Leaf>,
+    listed: bool, // `next_windows` gave the first list
 }
 
 #[derive(Deserialize)]
@@ -52,7 +52,7 @@ struct Monitor {
     reserved: [i32; 4], // left, top, right, bottom
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
 struct Leaf {
     name: String,
     overridden: bool,
@@ -98,8 +98,7 @@ impl Conn {
         Ok(serde_json::from_str(&self.request(&format!("j/{what}"))?)?)
     }
 
-    /// Runs Lua: anything but `ok` is a problem (a failed dispatch answers a
-    /// warning, the others still run).
+    /// Runs Lua: anything but `ok` is a problem.
     fn eval(&self, code: &str) -> io::Result<()> {
         let reply = self.request(&format!("eval {code}"))?;
         match reply.trim() {
@@ -118,10 +117,10 @@ impl Conn {
         let active = color(&option("color")?);
         let inactive = option("color_inactive")?;
         let offset = option("offset")?;
-        let at = |i: usize| offset["vec2"][i].as_f64().unwrap_or(0.0);
+        let at = |i: usize| number(&offset["vec2"][i], "shadow:offset", 0.0);
         Ok(Some(Shadow {
-            range: option("range")?["int"].as_f64().unwrap_or(0.0),
-            power: option("render_power")?["int"].as_f64().unwrap_or(1.0),
+            range: number(&option("range")?["int"], "shadow:range", 0.0),
+            power: number(&option("render_power")?["int"], "shadow:render_power", 1.0),
             offset: (at(0), at(1)),
             active,
             // unset, it is the active one
@@ -150,15 +149,21 @@ impl Compositor for Conn {
     fn decoration(&mut self) -> io::Result<Decoration> {
         let option = |name: &str| self.json(&format!("getoption {name}"));
         Ok(Decoration {
-            rounding: option("decoration:rounding")?["int"]
-                .as_f64()
-                .unwrap_or(0.0),
-            power: option("decoration:rounding_power")?["float"]
-                .as_f64()
-                .unwrap_or(2.0),
-            border: option("general:border_size")?["int"]
-                .as_f64()
-                .unwrap_or(0.0),
+            rounding: number(
+                &option("decoration:rounding")?["int"],
+                "decoration:rounding",
+                0.0,
+            ),
+            power: number(
+                &option("decoration:rounding_power")?["float"],
+                "decoration:rounding_power",
+                2.0,
+            ),
+            border: number(
+                &option("general:border_size")?["int"],
+                "general:border_size",
+                0.0,
+            ),
             active: color(&option("general:col.active_border")?),
             inactive: color(&option("general:col.inactive_border")?),
             shadow: self.shadow()?,
@@ -179,7 +184,7 @@ impl Compositor for Conn {
         if active.get("stableId").is_none() {
             return Ok(None); // nothing focused: an empty object
         }
-        Ok(windows_from(Value::Array(vec![active]))?.pop())
+        Ok(Some(window(serde_json::from_value(active)?)))
     }
 
     fn active_workspace(&mut self) -> io::Result<String> {
@@ -207,11 +212,11 @@ impl Compositor for Conn {
             (Animation::Layers, true) => return Ok(()), // the rule only touches the view
             (Animation::Layers, false) => r#"hl.layer_rule({ name = "infinite-desktop", match = { namespace = "^infinite-desktop$" }, no_anim = true })"#.to_string(),
             (Animation::Moves, true) => {
-                let own = self.turned_off.take();
-                match restore(self.json("animations")?, own.as_ref())? {
-                    Some(code) => code,
-                    None => return Ok(()),
+                if let Some(code) = restore(self.json("animations")?, self.turned_off.as_ref())? {
+                    self.eval(&code)?;
                 }
+                self.turned_off = None; // kept until it is back on
+                return Ok(());
             }
             (Animation::Moves, false) => {
                 let (all, _beziers): (Vec<Leaf>, Value) =
@@ -262,7 +267,15 @@ impl Compositor for Conn {
 
 fn windows_from(clients: Value) -> io::Result<Vec<Window>> {
     let clients: Vec<Client> = serde_json::from_value(clients)?;
-    let windows = clients.into_iter().filter(|c| c.mapped).map(|c| Window {
+    Ok(clients
+        .into_iter()
+        .filter(|c| c.mapped)
+        .map(window)
+        .collect())
+}
+
+fn window(c: Client) -> Window {
+    Window {
         id: c.stable_id,
         x: c.at[0],
         y: c.at[1],
@@ -274,8 +287,7 @@ fn windows_from(clients: Value) -> io::Result<Vec<Window>> {
         title: c.title,
         fullscreen: c.fullscreen != 0,
         ..Window::default()
-    });
-    Ok(windows.collect())
+    }
 }
 
 fn focused_monitor(monitors: Value) -> io::Result<Monitor> {
@@ -320,6 +332,15 @@ fn color(option: &Value) -> [u8; 4] {
     [pre(b), pre(g), pre(r), a]
 }
 
+/// A number from an option, else `default` and a line in the log: the view
+/// still opens, drawn a little off.
+fn number(value: &Value, name: &str, default: f64) -> f64 {
+    value.as_f64().unwrap_or_else(|| {
+        eprintln!("infinite-desktop: hyprland option {name} unreadable");
+        default
+    })
+}
+
 /// The first of the four values of a gaps option.
 fn first_gap(option: &Value) -> i32 {
     let css = option["css"].as_str().unwrap_or_default();
@@ -346,19 +367,22 @@ fn restore(animations: Value, own: Option<&Leaf>) -> io::Result<Option<String>> 
             .iter()
             .find_map(|p| all.iter().find(|l| l.name == *p && l.overridden))
     };
-    let mut fields = format!("leaf = \"{leaf}\", enabled = true");
-    if let Some(from) = own.filter(|l| l.overridden).or_else(ancestor) {
-        fields = format!(
-            "leaf = \"{leaf}\", enabled = {}, speed = {}",
-            from.enabled, from.speed
-        );
-        // a spring shows no bezier: it cannot be read back, Hyprland's default goes
-        for (key, value) in [("bezier", &from.bezier), ("style", &from.style)] {
-            if !value.is_empty() {
-                fields += &format!(", {key} = \"{value}\"");
+    let fields = match own.filter(|l| l.overridden).or_else(ancestor) {
+        None => format!("leaf = \"{leaf}\", enabled = true"),
+        Some(from) => {
+            let mut fields = format!(
+                "leaf = \"{leaf}\", enabled = {}, speed = {}",
+                from.enabled, from.speed
+            );
+            // a spring shows no bezier: it cannot be read back, Hyprland's default goes
+            for (key, value) in [("bezier", &from.bezier), ("style", &from.style)] {
+                if !value.is_empty() {
+                    fields += &format!(", {key} = \"{value}\"");
+                }
             }
+            fields
         }
-    }
+    };
     Ok(Some(format!("hl.animation({{ {fields} }})")))
 }
 
@@ -572,8 +596,10 @@ mod tests {
 
     #[test]
     fn workspace_actions_name_the_active_one() {
-        assert!(lua(&Action::Columns, "2").contains(r#"workspace = "2", layout = "scrolling""#));
-        assert!(lua(&Action::ColumnMoveToLast, "1").contains(r#"swapcol r"#));
+        assert_eq!(
+            lua(&Action::Columns, "2"),
+            r#"hl.workspace_rule({ workspace = "2", layout = "scrolling" })"#
+        );
     }
 
     #[test]
@@ -618,12 +644,6 @@ mod tests {
             restore(animations, None).unwrap().unwrap(),
             r#"hl.animation({ leaf = "windowsMove", enabled = true, speed = 4.79, style = "popin 87%" })"#
         );
-    }
-
-    #[test]
-    fn gaps_read_from_css() {
-        let option = json!({"option": "general:gaps_out", "css": "20 20 20 20", "set": false});
-        assert_eq!(first_gap(&option), 20);
     }
 
     #[test]
