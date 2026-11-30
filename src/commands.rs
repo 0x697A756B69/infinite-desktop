@@ -1,5 +1,6 @@
-use crate::compositor::{self, runtime_path};
-use crate::logic::{self, Action, Dir, Rng, Window};
+use crate::compositor::{self, runtime_path, Compositor};
+use crate::logic::{self, Action, Column, Dir, Rng, SavedWindow, Window};
+use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,19 +8,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const LOCK_FILE: &str = "floating_tile_toggle.lock"; // in $XDG_RUNTIME_DIR
 const STATE_FILE: &str = "floating_tile_state.json";
 
-/// `navigate`, `move`, `move-tiled` or `resize`.
+/// `navigate`, `move`, `move-tiled` or `resize`; only `navigate` acts with no
+/// focused window.
 pub fn with_dir(cmd: &str, dir: Dir, step: i32) -> io::Result<()> {
     let mut conn = compositor::open()?;
     let focused = conn.focused_window()?;
+    let screen = conn.screen()?;
     if cmd == "resize" {
-        let screen = conn.screen()?;
         let action = focused.and_then(|w| logic::resize(&w, screen, dir, step));
-        return conn.send(Vec::from_iter(action).as_slice());
+        return conn.send(action.as_slice());
     }
     let workspace = conn.active_workspace()?;
     let mut windows = conn.windows()?;
     windows.retain(|w| w.workspace == workspace);
-    let screen = conn.screen()?;
     let actions = match (cmd, focused) {
         ("navigate", focused) => logic::navigate(&windows, focused.as_ref(), screen, dir),
         (_, None) => return Ok(()),
@@ -44,7 +45,7 @@ pub fn toggle(gap: i32) -> io::Result<()> {
     let mut conn = compositor::open()?;
     let workspace = conn.active_workspace()?;
     let windows = conn.windows()?;
-    let focused = conn.focused_window().unwrap_or(None).map(|w| w.id);
+    let focused = conn.focused_window()?.map(|w| w.id);
     let state = runtime_path(STATE_FILE)?;
     let mut saved: logic::Saved = fs::read_to_string(&state)
         .ok()
@@ -65,52 +66,84 @@ pub fn toggle(gap: i32) -> io::Result<()> {
     if saved != before {
         fs::write(&state, serde_json::to_string_pretty(&saved)?)?;
     }
-    // all tiled and no place kept: each window stays where it is tiled, which
-    // mango forgets as it floats them (it centres them all, one on another)
-    let positions = match positions {
-        None if !floating && !conn.floats_in_place() => {
-            let here = windows.iter().filter(|w| w.workspace == workspace);
-            actions.extend(here.clone().map(|w| Action::MoveTo {
+    let conn = &mut *conn;
+    match positions {
+        Some(positions) => to_canvas(conn, &windows, &workspace, actions, &positions, gap),
+        None if floating => to_columns(conn, &workspace, actions, &columns, focused.as_deref()),
+        None if conn.floats_in_place() => conn.send(&actions),
+        // all tiled and no place kept: each window stays where it is tiled,
+        // which mango forgets as it floats them (it centres them all, one on
+        // another)
+        None => {
+            let here: Vec<&Window> = windows
+                .iter()
+                .filter(|w| w.workspace == workspace)
+                .collect();
+            actions.extend(here.iter().map(|w| Action::MoveTo {
                 window: w.id.clone(),
                 x: w.x,
                 y: w.y,
             }));
-            Some(here.map(|w| (w.id.clone(), w.into())).collect())
+            let positions = here.iter().map(|w| (w.id.clone(), SavedWindow::from(*w)));
+            to_canvas(
+                conn,
+                &windows,
+                &workspace,
+                actions,
+                &positions.collect(),
+                gap,
+            )
         }
-        positions => positions,
-    };
-    let Some(positions) = positions else {
-        if columns.is_empty() {
-            return conn.send(&actions);
-        }
-        actions.insert(0, Action::Columns); // before the windows tile
-        conn.send(&actions)?;
-        let windows = conn.windows()?; // tiled now
-        let focused = focused.as_deref();
-        return conn.send(&logic::restore(&columns, &windows, &workspace, focused));
-    };
-    // back to the canvas: the windows tiled since have no place there yet
-    let new: Vec<&Window> = windows
+    }
+}
+
+/// Tiles the workspace, then puts its windows back in `columns`.
+fn to_columns(
+    conn: &mut dyn Compositor,
+    workspace: &str,
+    mut actions: Vec<Action>,
+    columns: &[Column],
+    focused: Option<&str>,
+) -> io::Result<()> {
+    if columns.is_empty() {
+        return conn.send(&actions);
+    }
+    actions.insert(0, Action::Columns); // before the windows tile
+    conn.send(&actions)?;
+    let windows = conn.windows()?; // tiled now
+    conn.send(&logic::restore(columns, &windows, workspace, focused))
+}
+
+/// Floats the workspace back to `positions`, at their sizes; the windows tiled
+/// since have no place there yet and go on free spots around the others.
+fn to_canvas(
+    conn: &mut dyn Compositor,
+    windows: &[Window],
+    workspace: &str,
+    actions: Vec<Action>,
+    positions: &BTreeMap<String, SavedWindow>,
+    gap: i32,
+) -> io::Result<()> {
+    let tiled = windows
         .iter()
-        .filter(|w| w.workspace == workspace && !w.floating && !positions.contains_key(&w.id))
-        .collect();
-    actions.extend(new.iter().map(|w| logic::toggle_floating(w)));
+        .filter(|w| w.workspace == workspace && !w.floating);
+    let (kept, new): (Vec<&Window>, Vec<&Window>) =
+        tiled.partition(|w| positions.contains_key(&w.id));
     // the moves after the sizes, which a compositor may have to give back
-    let (moves, floats): (Vec<Action>, Vec<Action>) = actions
+    let (moves, mut floats): (Vec<Action>, Vec<Action>) = actions
         .into_iter()
         .partition(|a| matches!(a, Action::MoveTo { .. }));
+    floats.extend(new.iter().map(|w| logic::toggle_floating(w)));
     conn.send(&floats)?;
-    let sizes: Vec<(String, i32, i32)> = floats
+    let sizes: Vec<(String, i32, i32)> = kept
         .iter()
-        .filter_map(|a| match a {
-            Action::ToggleFloating { window } => {
-                positions.get(window).map(|p| (window.clone(), p.w, p.h))
-            }
-            _ => None,
-        })
+        .map(|w| (w.id.clone(), positions[&w.id].w, positions[&w.id].h))
         .collect();
     conn.restore_sizes(&sizes)?;
     conn.send(&moves)?;
+    if new.is_empty() {
+        return Ok(());
+    }
     let mut windows = conn.windows()?; // their floating sizes
     windows.retain(|w| w.workspace == workspace);
     let (new, others): (Vec<Window>, Vec<Window>) = windows
@@ -158,5 +191,5 @@ pub fn spread(gap: i32) -> io::Result<()> {
 /// Seeded by the clock: a new layout each time.
 pub fn clock_rng() -> Rng {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    Rng::new(now.map_or(0, |d| d.as_nanos() as u64))
+    Rng::new(now.unwrap_or_default().as_nanos() as u64)
 }
