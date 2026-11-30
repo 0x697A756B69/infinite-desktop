@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::env;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -93,13 +93,12 @@ impl Conn {
 
     /// Next line from Umbriel.
     fn message(&mut self) -> io::Result<Value> {
-        let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            return Err(io::Error::new(
+        let line = super::read_line(&mut self.reader)?.ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "umbriel closed the connection",
-            ));
-        }
+            )
+        })?;
         Ok(serde_json::from_str(&line)?)
     }
 
@@ -164,10 +163,8 @@ impl Compositor for Conn {
     fn frame(&mut self) -> io::Result<Duration> {
         let output = self.focused_output()?;
         let current = output.modes.iter().find(|m| m.current);
-        let mhz = current
-            .map_or(60_000, |m| m.refresh_mhz)
-            .clamp(30_000, 500_000);
-        Ok(Duration::from_secs_f64(1000.0 / f64::from(mhz)))
+        let mhz = current.map_or(60_000, |m| m.refresh_mhz);
+        Ok(super::frame_at(f64::from(mhz) / 1000.0))
     }
 
     /// How wide a column of the focused screen would be at a fraction of 1: the
@@ -272,6 +269,7 @@ mod tests {
     use super::*;
     use crate::logic::Dir;
     use serde_json::json;
+    use std::io::BufRead;
 
     fn pair(replies: &str) -> (Conn, UnixStream) {
         let (ours, mut theirs) = UnixStream::pair().unwrap();

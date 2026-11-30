@@ -9,7 +9,7 @@ pub mod umbriel;
 use crate::logic::{Action, Screen, Window};
 use std::env;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, BufRead};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -118,4 +118,19 @@ pub fn env_var(name: &str) -> io::Result<OsString> {
 /// `name` in $XDG_RUNTIME_DIR, private to the user and cleared at logout.
 pub fn runtime_path(name: &str) -> io::Result<PathBuf> {
     Ok(PathBuf::from(env_var("XDG_RUNTIME_DIR")?).join(name))
+}
+
+/// Time between two frames at `hz`, kept within 30–500 Hz.
+pub fn frame_at(hz: f64) -> Duration {
+    Duration::from_secs_f64(1.0 / hz.clamp(30.0, 500.0))
+}
+
+/// A line, its bytes not UTF-8 replaced (an X11 title may be Latin-1); None at
+/// the end.
+pub fn read_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    if reader.read_until(b'\n', &mut bytes)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }

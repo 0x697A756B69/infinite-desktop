@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::env;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -128,7 +128,7 @@ impl Conn {
         let mut values = Vec::new();
         let mut first = Ok(());
         for request in requests {
-            let Some(line) = read_line(&mut replies)? else {
+            let Some(line) = super::read_line(&mut replies)? else {
                 return Err(io::Error::other("labwc closed the socket"));
             };
             let reply: Value = serde_json::from_str(&line)?;
@@ -172,13 +172,11 @@ impl Compositor for Conn {
 
     fn focused_window(&mut self) -> io::Result<Option<Window>> {
         let (views, state) = self.read()?;
-        let focused = views
+        let windows = windows_from(&views, &state.workspace);
+        Ok(views
             .iter()
             .find(|v| v.focused)
-            .map(|v| v.identifier.clone());
-        Ok(windows_from(&views, &state.workspace)
-            .into_iter()
-            .find(|w| Some(&w.id) == focused.as_ref()))
+            .and_then(|f| windows.into_iter().find(|w| w.id == f.identifier)))
     }
 
     fn active_workspace(&mut self) -> io::Result<String> {
@@ -196,13 +194,7 @@ impl Compositor for Conn {
     }
 
     fn frame(&mut self) -> io::Result<Duration> {
-        let refresh = self.output()?.refresh;
-        let hz = if refresh > 0 {
-            f64::from(refresh) / 1000.0
-        } else {
-            60.0
-        };
-        Ok(Duration::from_secs_f64(1.0 / hz))
+        Ok(frame_of(self.output()?.refresh))
     }
 
     /// The width of the screen less its panels: labwc has no columns.
@@ -226,11 +218,9 @@ impl Compositor for Conn {
         } else {
             self.read()?.1.outputs
         };
-        let done = self.run(&commands(actions, &self.views, &outputs)?);
-        if done.is_err() {
-            self.views.clear(); // a window may have gone: read them again next time
-        }
-        done
+        // a window may have gone: read them again next time
+        self.run(&commands(actions, &self.views, &outputs)?)
+            .inspect_err(|_| self.views.clear())
     }
 
     /// The first call answers at once: the list to start from. labwc sends
@@ -241,7 +231,7 @@ impl Compositor for Conn {
                 .events
                 .as_mut()
                 .ok_or_else(|| io::Error::other("not watching"))?;
-            let Some(line) = read_line(events)? else {
+            let Some(line) = super::read_line(events)? else {
                 return Err(io::Error::other("labwc closed the watch"));
             };
             let views: Vec<View> = serde_json::from_str(&line)?;
@@ -257,14 +247,13 @@ impl Compositor for Conn {
     }
 }
 
-/// A line, its bytes not UTF-8 replaced (an X11 title may be Latin-1); None at
-/// the end.
-fn read_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
-    let mut bytes = Vec::new();
-    if reader.read_until(b'\n', &mut bytes)? == 0 {
-        return Ok(None);
-    }
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+/// Time between two frames at a refresh in mHz, 60 Hz if unknown.
+fn frame_of(refresh: i32) -> Duration {
+    super::frame_at(if refresh > 0 {
+        f64::from(refresh) / 1000.0
+    } else {
+        60.0
+    })
 }
 
 /// Only the views with an identifier: the others are no windows to the
@@ -476,20 +465,18 @@ fn snaps(mut views: Vec<&View>) -> Vec<(&View, &'static str)> {
     views.sort_by_key(|v| (center(v), v.id));
     let right = views.split_off(views.len() / 2);
     let mut snaps = Vec::new();
-    for (mut half, side) in [(views, "left"), (right, "right")] {
+    let sides = [
+        (views, "left", ["up-left", "down-left"]),
+        (right, "right", ["up-right", "down-right"]),
+    ];
+    for (mut half, side, quarters) in sides {
         if half.len() == 1 {
             snaps.push((half[0], side));
             continue;
         }
         half.sort_by_key(|v| (center(v).1, v.id));
         for (i, v) in half.into_iter().enumerate() {
-            let edge = match (side, i % 2) {
-                ("left", 0) => "up-left",
-                ("left", _) => "down-left",
-                (_, 0) => "up-right",
-                _ => "down-right",
-            };
-            snaps.push((v, edge));
+            snaps.push((v, quarters[i % 2]));
         }
     }
     snaps
@@ -679,13 +666,19 @@ mod tests {
             c(&[Action::FocusDir { dir: Dir::Right }], &v),
             ["2 Focus", "2 Raise"]
         );
+        assert_eq!(
+            c(&[Action::MoveTiled { dir: Dir::Down }], &v),
+            [
+                "1 SnapToEdge direction=down-right",
+                "3 SnapToEdge direction=left"
+            ]
+        );
         assert!(c(&[Action::FocusDir { dir: Dir::Left }], &v).is_empty());
     }
 
     #[test]
-    fn edge_names() {
-        assert_eq!(edge_name(LEFT), "left");
-        assert_eq!(edge_name(BOTTOM | RIGHT), "down-right");
-        assert_eq!(edge_name(0), "center");
+    fn frame_follows_the_refresh() {
+        assert_eq!(frame_of(143_912).as_micros(), 6948);
+        assert_eq!(frame_of(0).as_micros(), 16666, "unknown: 60 Hz");
     }
 }

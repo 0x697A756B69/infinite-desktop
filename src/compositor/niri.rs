@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -105,11 +105,7 @@ fn event(events: &mut BufReader<UnixStream>) -> io::Result<Value> {
 }
 
 fn read(socket: &mut BufReader<UnixStream>) -> io::Result<String> {
-    let mut line = String::new();
-    if socket.read_line(&mut line)? == 0 {
-        return Err(io::Error::other("niri closed the connection"));
-    }
-    Ok(line)
+    super::read_line(socket)?.ok_or_else(|| io::Error::other("niri closed the connection"))
 }
 
 /// `{"Ok": x}` → x; `{"Err": message}` → an error with niri's message.
@@ -265,7 +261,7 @@ fn frame_of(output: &Value) -> Duration {
     let millihertz = output["modes"][mode]["refresh_rate"]
         .as_f64()
         .unwrap_or(60_000.0);
-    Duration::from_secs_f64(1.0 / (millihertz / 1000.0).clamp(30.0, 500.0))
+    super::frame_at(millihertz / 1000.0)
 }
 
 /// Whether an event can mean a window came, went or floated.

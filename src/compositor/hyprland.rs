@@ -311,7 +311,7 @@ fn screen_of(m: &Monitor) -> Screen {
 }
 
 fn frame_of(m: &Monitor) -> Duration {
-    Duration::from_secs_f64(1.0 / m.refresh_rate.clamp(30.0, 500.0))
+    super::frame_at(m.refresh_rate)
 }
 
 /// The screen's width less what bars reserve and the outer gaps.

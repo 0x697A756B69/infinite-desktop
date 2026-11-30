@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -110,8 +110,8 @@ impl Conn {
     fn ask(&self, request: &str) -> io::Result<Value> {
         let mut socket = Conn::connect()?;
         socket.write_all(format!("{request}\n").as_bytes())?;
-        let mut line = String::new();
-        BufReader::new(socket).read_line(&mut line)?;
+        let line = super::read_line(&mut BufReader::new(socket))?
+            .ok_or_else(|| io::Error::other(format!("mango: no reply: {request}")))?;
         let reply: Value = serde_json::from_str(&line)?;
         match reply["error"].as_str() {
             Some(e) => Err(io::Error::other(format!("mango: {e}: {request}"))),
@@ -231,7 +231,7 @@ impl Compositor for Conn {
 
     /// mango does not tell the refresh rate.
     fn frame(&mut self) -> io::Result<Duration> {
-        Ok(Duration::from_secs_f64(1.0 / 60.0))
+        Ok(super::frame_at(60.0))
     }
 
     /// What `set_proportion`'s proportions are of.
@@ -293,10 +293,9 @@ impl Compositor for Conn {
                 .events
                 .as_mut()
                 .ok_or_else(|| io::Error::other("not watching"))?;
-            let mut line = String::new();
-            if events.read_line(&mut line)? == 0 {
+            let Some(line) = super::read_line(events)? else {
                 return Err(io::Error::other("mango closed the watch"));
-            }
+            };
             let raw = parse_clients(&serde_json::from_str(&line)?)?;
             let shape: Vec<Shape> = raw.iter().map(shape).collect();
             if self.listed.as_ref() == Some(&shape) {
