@@ -9,7 +9,7 @@
 //! tag of a monitor.
 
 use super::{Animation, Compositor};
-use crate::logic::{Action, Dir, Screen, Window};
+use crate::logic::{Action, Screen, Window};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -20,8 +20,6 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// The tag the floating windows wait on while the zoomed-out view shows:
-/// mango's special tag, out of sight until the user calls it.
 /// What mango leaves of a screen's width to its scroller columns, with its
 /// default struts (20 on each side) and gap between windows (5).
 const SCROLLER_MARGIN: i32 = 2 * 20 + 5;
@@ -120,12 +118,12 @@ impl Conn {
     }
 
     fn clients(&self) -> io::Result<Vec<Raw>> {
-        parse_clients(&self.ask("get all-clients")?)
+        parse_clients(self.ask("get all-clients")?)
     }
 
     fn monitors(&self) -> io::Result<Vec<Monitor>> {
         Ok(serde_json::from_value(
-            self.ask("get all-monitors")?["monitors"].clone(),
+            self.ask("get all-monitors")?["monitors"].take(),
         )?)
     }
 
@@ -144,17 +142,17 @@ impl Conn {
         Ok(windows)
     }
 
-    /// Sends them all, the first error kept.
     fn run(&self, commands: &[String]) -> io::Result<()> {
-        first_error(
-            commands
-                .iter()
-                .map(|c| self.ask(&format!("dispatch {c}")).map(drop)),
-        )
+        // all sent, the first error kept
+        let sent: Vec<io::Result<()>> = commands
+            .iter()
+            .map(|c| self.ask(&format!("dispatch {c}")).map(drop))
+            .collect();
+        sent.into_iter().collect()
     }
 
     fn send_one(&mut self, a: &Action) -> io::Result<()> {
-        // mango places a window that floats or tiles: read where
+        // a MoveTo is absolute: read the positions if they may have changed
         if self.stale && matches!(a, Action::MoveTo { .. }) {
             self.windows()?;
         }
@@ -165,17 +163,18 @@ impl Conn {
                 | Action::ResizeBy { .. }
                 | Action::Focus { .. }
         );
-        let commands = match a {
-            Action::ColumnMoveToLast => return self.column_move_to_last(),
-            _ => command(a, &mut self.clients)?,
-        };
-        let done = self.run(&commands);
+        if let Action::ColumnMoveToLast = a {
+            return self.column_move_to_last();
+        }
+        let command = command(a, &mut self.clients)?;
+        let done = self.run(&[command]);
         self.stale |= !keeps;
         done
     }
 
     /// Swaps the focused window to the right until no column is past it.
     fn column_move_to_last(&mut self) -> io::Result<()> {
+        self.stale = true;
         for _ in 0..self.clients.len() {
             let raw = self.clients()?;
             let Some(focused) = raw.iter().find(|c| c.is_focused && !c.is_floating) else {
@@ -216,7 +215,11 @@ impl Compositor for Conn {
 
     /// The first tag the active monitor shows.
     fn active_workspace(&mut self) -> io::Result<String> {
-        Ok(shown(&self.monitor()?))
+        let m = self.monitor()?;
+        Ok(workspace(
+            &m.name,
+            m.active_tags.first().copied().unwrap_or(1),
+        ))
     }
 
     fn screen(&mut self) -> io::Result<Screen> {
@@ -260,13 +263,15 @@ impl Compositor for Conn {
         if self.clients.is_empty() {
             self.windows()?;
         }
-        first_error(actions.iter().map(|a| self.send_one(a)))
+        // all sent, the first error kept
+        let sent: Vec<io::Result<()>> = actions.iter().map(|a| self.send_one(a)).collect();
+        sent.into_iter().collect()
     }
 
     /// mango centres a window that floats, its size its own: give back the
     /// one it had on the canvas.
-    fn floats_in_place(&self) -> bool {
-        false
+    fn centres_floats(&self) -> bool {
+        true
     }
 
     fn restore_sizes(&mut self, sizes: &[(String, i32, i32)]) -> io::Result<()> {
@@ -296,7 +301,7 @@ impl Compositor for Conn {
             let Some(line) = super::read_line(events)? else {
                 return Err(io::Error::other("mango closed the watch"));
             };
-            let raw = parse_clients(&serde_json::from_str(&line)?)?;
+            let raw = parse_clients(serde_json::from_str(&line)?)?;
             let shape: Vec<Shape> = raw.iter().map(shape).collect();
             if self.listed.as_ref() == Some(&shape) {
                 continue;
@@ -307,19 +312,8 @@ impl Compositor for Conn {
     }
 }
 
-fn parse_clients(reply: &Value) -> io::Result<Vec<Raw>> {
-    Ok(serde_json::from_value(reply["clients"].clone())?)
-}
-
-/// Goes through them all, keeps the first error.
-fn first_error(results: impl Iterator<Item = io::Result<()>>) -> io::Result<()> {
-    let mut first = Ok(());
-    for r in results {
-        if first.is_ok() {
-            first = r;
-        }
-    }
-    first
+fn parse_clients(mut reply: Value) -> io::Result<Vec<Raw>> {
+    Ok(serde_json::from_value(reply["clients"].take())?)
 }
 
 fn shape(c: &Raw) -> Shape {
@@ -335,11 +329,6 @@ fn shape(c: &Raw) -> Shape {
 
 fn workspace(monitor: &str, tag: u32) -> String {
     format!("{monitor}:{tag}")
-}
-
-/// The workspace a monitor shows: its first tag.
-fn shown(m: &Monitor) -> String {
-    workspace(&m.name, m.active_tags.first().copied().unwrap_or(1))
 }
 
 /// The windows, and the clients they are. A window on several tags is on
@@ -417,16 +406,10 @@ fn offset(d: i32) -> String {
     }
 }
 
-/// The commands for one action. A position mango reads as an offset when
+/// The command for one action. A position mango reads as an offset when
 /// it is negative: windows move by offsets from where they were seen,
 /// which the moves keep up to date.
-fn command(action: &Action, clients: &mut Clients) -> io::Result<Vec<String>> {
-    let dir = |d: &Dir| match d {
-        Dir::Left => "left",
-        Dir::Right => "right",
-        Dir::Up => "up",
-        Dir::Down => "down",
-    };
+fn command(action: &Action, clients: &mut Clients) -> io::Result<String> {
     match action {
         Action::MoveBy { window, dx, dy } => move_by(clients, window, *dx, *dy),
         Action::MoveTo { window, x, y } => {
@@ -434,28 +417,23 @@ fn command(action: &Action, clients: &mut Clients) -> io::Result<Vec<String>> {
             move_by(clients, window, x - c.x, y - c.y)
         }
         // mango keeps a floating window's corner as it resizes it
-        Action::ResizeBy { dw, dh } => {
-            Ok(vec![format!("resizewin,{},{}", offset(*dw), offset(*dh))])
-        }
-        Action::Focus { window } => Ok(vec![format!(
-            "focusid client,{}",
-            client(clients, window)?.id
-        )]),
-        Action::FocusDir { dir: d } => Ok(vec![format!("focusdir,{}", dir(d))]),
-        Action::MoveTiled { dir: d } => Ok(vec![format!("exchange_client,{}", dir(d))]),
-        Action::ToggleFloating { window } => Ok(vec![format!(
+        Action::ResizeBy { dw, dh } => Ok(format!("resizewin,{},{}", offset(*dw), offset(*dh))),
+        Action::Focus { window } => Ok(format!("focusid client,{}", client(clients, window)?.id)),
+        Action::FocusDir { dir: d } => Ok(format!("focusdir,{}", d.name())),
+        Action::MoveTiled { dir: d } => Ok(format!("exchange_client,{}", d.name())),
+        Action::ToggleFloating { window } => Ok(format!(
             "togglefloating client,{}",
             client(clients, window)?.id
-        )]),
-        Action::Columns => Ok(vec!["setlayout,scroller".into()]),
-        Action::ConsumeLeft => Ok(vec!["scroller_stack,left".into()]),
-        Action::SetWidth { fraction } => Ok(vec![format!("set_proportion,{fraction}")]),
-        // `send` reads the windows for them
-        Action::ColumnMoveToLast => Ok(Vec::new()),
+        )),
+        Action::Columns => Ok("setlayout,scroller".into()),
+        Action::ConsumeLeft => Ok("scroller_stack,left".into()),
+        Action::SetWidth { fraction } => Ok(format!("set_proportion,{fraction}")),
+        // `column_move_to_last` reads the windows for it
+        Action::ColumnMoveToLast => unreachable!(),
     }
 }
 
-fn move_by(clients: &mut Clients, window: &str, dx: i32, dy: i32) -> io::Result<Vec<String>> {
+fn move_by(clients: &mut Clients, window: &str, dx: i32, dy: i32) -> io::Result<String> {
     let c = client(clients, window)?;
     let moved = Client {
         x: c.x + dx,
@@ -464,7 +442,7 @@ fn move_by(clients: &mut Clients, window: &str, dx: i32, dy: i32) -> io::Result<
     };
     clients.insert(window.to_string(), moved);
     let (dx, dy) = (offset(dx), offset(dy));
-    Ok(vec![format!("movewin,{dx},{dy} client,{}", c.id)])
+    Ok(format!("movewin,{dx},{dy} client,{}", c.id))
 }
 
 #[cfg(test)]
@@ -485,7 +463,8 @@ mod tests {
              "is_minimized": true},
             {"id": 6, "foreign_toplevel_id": "e", "monitor": "HDMI-1", "tags": [1, 3]},
             {"id": 7, "foreign_toplevel_id": "f", "monitor": "HDMI-1", "tags": [0],
-             "is_floating": true}
+             "is_floating": true},
+            {"id": 8, "monitor": "DP-1", "tags": [1]}
         ]))
         .unwrap()
     }
@@ -515,6 +494,7 @@ mod tests {
         assert_eq!(b.workspace, "DP-1:1");
         assert_eq!(workspace_of(&windows, "c"), "DP-1:0");
         assert!(windows.iter().find(|w| w.id == "d").unwrap().minimized);
+        assert_eq!(windows.len(), 6, "a client with no toplevel is no window");
         assert_eq!(
             clients["a"],
             Client {
@@ -543,7 +523,7 @@ mod tests {
         };
         assert_eq!(
             command(&to, &mut clients).unwrap(),
-            ["movewin,-23,+20 client,2"]
+            "movewin,-23,+20 client,2"
         );
         let by = Action::MoveBy {
             window: "b".into(),
@@ -552,26 +532,11 @@ mod tests {
         };
         assert_eq!(
             command(&by, &mut clients).unwrap(),
-            ["movewin,+5,-5 client,2"]
+            "movewin,+5,-5 client,2"
         );
         assert_eq!((clients["b"].x, clients["b"].y), (-595, 25));
         let gone = Action::Focus { window: "z".into() };
         assert!(command(&gone, &mut clients).is_err());
-    }
-
-    #[test]
-    fn every_result_is_waited_for_the_first_error_kept() {
-        let mut seen = 0;
-        let results = (0..3).map(|i| {
-            seen += 1;
-            if i == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::other(i.to_string()))
-            }
-        });
-        assert_eq!(first_error(results).unwrap_err().to_string(), "1");
-        assert_eq!(seen, 3);
     }
 
     #[test]

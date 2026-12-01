@@ -70,7 +70,7 @@ pub fn toggle(gap: i32) -> io::Result<()> {
     match positions {
         Some(positions) => to_canvas(conn, &windows, &workspace, actions, &positions, gap),
         None if floating => to_columns(conn, &workspace, actions, &columns, focused.as_deref()),
-        None if conn.floats_in_place() => conn.send(&actions),
+        None if !conn.centres_floats() => conn.send(&actions),
         // all tiled and no place kept: each window stays where it is tiled,
         // which mango forgets as it floats them (it centres them all, one on
         // another)

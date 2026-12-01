@@ -108,6 +108,18 @@ pub enum Dir {
     Down,
 }
 
+impl Dir {
+    /// As the compositors write it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Dir::Left => "left",
+            Dir::Right => "right",
+            Dir::Up => "up",
+            Dir::Down => "down",
+        }
+    }
+}
+
 impl FromStr for Dir {
     type Err = serde_json::Error;
 

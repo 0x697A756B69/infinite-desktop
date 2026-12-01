@@ -429,13 +429,7 @@ fn move_tiled(views: &Views, dir: Dir) -> Vec<String> {
             format!("{} SnapToEdge direction={}", n.id, edge_name(f.edge)),
         ],
         None => {
-            let edge = match dir {
-                Dir::Left => "left",
-                Dir::Right => "right",
-                Dir::Up => "up",
-                Dir::Down => "down",
-            };
-            vec![format!("{} SnapToEdge direction={edge}", f.id)]
+            vec![format!("{} SnapToEdge direction={}", f.id, dir.name())]
         }
     }
 }
