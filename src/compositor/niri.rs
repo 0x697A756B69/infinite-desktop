@@ -95,16 +95,15 @@ fn ask(socket: &mut BufReader<UnixStream>, request: &Value) -> io::Result<Value>
     let mut line = serde_json::to_vec(request)?;
     line.push(b'\n');
     socket.get_mut().write_all(&line)?;
-    answer(&read(socket)?)
+    answer(&super::read_line(socket, "niri")?)
 }
 
 /// The next event on an `EventStream` connection.
 fn event(events: &mut BufReader<UnixStream>) -> io::Result<Value> {
-    Ok(serde_json::from_str(&read(events)?)?)
-}
-
-fn read(socket: &mut BufReader<UnixStream>) -> io::Result<String> {
-    super::read_line(socket)?.ok_or_else(|| io::Error::other("niri closed the connection"))
+    Ok(serde_json::from_str(&super::read_line(
+        events,
+        "niri (events)",
+    )?)?)
 }
 
 /// `{"Ok": x}` → x; `{"Err": message}` → an error with niri's message.

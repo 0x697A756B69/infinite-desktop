@@ -108,8 +108,7 @@ impl Conn {
     fn ask(&self, request: &str) -> io::Result<Value> {
         let mut socket = Conn::connect()?;
         socket.write_all(format!("{request}\n").as_bytes())?;
-        let line = super::read_line(&mut BufReader::new(socket))?
-            .ok_or_else(|| io::Error::other(format!("mango: no reply: {request}")))?;
+        let line = super::read_line(&mut BufReader::new(socket), &format!("mango ({request})"))?;
         let reply: Value = serde_json::from_str(&line)?;
         match reply["error"].as_str() {
             Some(e) => Err(io::Error::other(format!("mango: {e}: {request}"))),
@@ -298,9 +297,7 @@ impl Compositor for Conn {
                 .events
                 .as_mut()
                 .ok_or_else(|| io::Error::other("not watching"))?;
-            let Some(line) = super::read_line(events)? else {
-                return Err(io::Error::other("mango closed the watch"));
-            };
+            let line = super::read_line(events, "mango (watch)")?;
             let raw = parse_clients(serde_json::from_str(&line)?)?;
             let shape: Vec<Shape> = raw.iter().map(shape).collect();
             if self.listed.as_ref() == Some(&shape) {

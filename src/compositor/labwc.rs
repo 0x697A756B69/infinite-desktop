@@ -128,9 +128,7 @@ impl Conn {
         let mut values = Vec::new();
         let mut first = Ok(());
         for request in requests {
-            let Some(line) = super::read_line(&mut replies)? else {
-                return Err(io::Error::other("labwc closed the socket"));
-            };
+            let line = super::read_line(&mut replies, "labwc")?;
             let reply: Value = serde_json::from_str(&line)?;
             if let (Some(e), true) = (reply["error"].as_str(), first.is_ok()) {
                 first = Err(io::Error::other(format!("labwc: {e}: {request}")));
@@ -231,9 +229,7 @@ impl Compositor for Conn {
                 .events
                 .as_mut()
                 .ok_or_else(|| io::Error::other("not watching"))?;
-            let Some(line) = super::read_line(events)? else {
-                return Err(io::Error::other("labwc closed the watch"));
-            };
+            let line = super::read_line(events, "labwc (watch)")?;
             let views: Vec<View> = serde_json::from_str(&line)?;
             let shape: Vec<Shape> = views.iter().map(shape).collect();
             if self.listed.as_ref() == Some(&shape) {

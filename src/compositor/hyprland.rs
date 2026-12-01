@@ -7,7 +7,7 @@ use crate::logic::{Action, Dir, Screen, Window};
 use serde::Deserialize;
 use serde_json::Value;
 use std::env;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -249,16 +249,7 @@ impl Compositor for Conn {
                 .events
                 .as_mut()
                 .ok_or_else(|| io::Error::other("not watching"))?;
-            loop {
-                // bytes: a title need not be valid UTF-8
-                let mut line = Vec::new();
-                if events.read_until(b'\n', &mut line)? == 0 {
-                    return Err(io::Error::other("hyprland closed the connection"));
-                }
-                if changes_windows(String::from_utf8_lossy(&line).trim_end()) {
-                    break;
-                }
-            }
+            while !changes_windows(super::read_line(events, "hyprland (events)")?.trim_end()) {}
         }
         self.listed = true;
         self.windows()

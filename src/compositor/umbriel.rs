@@ -79,6 +79,8 @@ impl Conn {
             }
         };
         let mut conn = Conn::from_stream(UnixStream::connect(&path)?)?;
+        // No `ok` comes back: Umbriel sends the event's current state at once
+        // (for `windows`, the list `next_windows` first returns).
         let request = json!({"cmd": "subscribe", "events": [event]});
         writeln!(conn.writer, "{request}")?;
         Ok(conn)
@@ -93,13 +95,10 @@ impl Conn {
 
     /// Next line from Umbriel.
     fn message(&mut self) -> io::Result<Value> {
-        let line = super::read_line(&mut self.reader)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "umbriel closed the connection",
-            )
-        })?;
-        Ok(serde_json::from_str(&line)?)
+        Ok(serde_json::from_str(&super::read_line(
+            &mut self.reader,
+            "umbriel",
+        )?)?)
     }
 
     /// Next `ok` value, skipping events.
@@ -117,9 +116,13 @@ impl Conn {
         }
     }
 
+    fn call(&mut self, request: Value) -> io::Result<Value> {
+        writeln!(self.writer, "{request}")?;
+        self.reply()
+    }
+
     fn query<T: DeserializeOwned>(&mut self, cmd: &str) -> io::Result<T> {
-        writeln!(self.writer, "{}", json!({ "cmd": cmd }))?;
-        Ok(serde_json::from_value(self.reply()?)?)
+        Ok(serde_json::from_value(self.call(json!({ "cmd": cmd }))?)?)
     }
 
     fn focused_output(&mut self) -> io::Result<Output> {
@@ -171,9 +174,9 @@ impl Compositor for Conn {
     /// usable width less the tiling gaps (measured: four of them).
     fn tiling_width(&mut self) -> io::Result<i32> {
         let width = self.focused_output()?.usable_area.width;
-        let request = json!({"cmd": "config-get", "args": ["layout.gap"]});
-        writeln!(self.writer, "{request}")?;
-        let gap = self.reply()?["value"].as_i64().unwrap_or(0);
+        let gap = self.call(json!({"cmd": "config-get", "args": ["layout.gap"]}))?["value"]
+            .as_i64()
+            .unwrap_or(0);
         Ok(width - 4 * gap as i32)
     }
 
@@ -199,8 +202,7 @@ impl Compositor for Conn {
         } else {
             json!({"cmd": "config-set", "args": [key, "false"]})
         };
-        writeln!(self.writer, "{request}")?;
-        self.reply().map(drop)
+        self.call(request).map(drop)
     }
 
     /// Reads one reply per action.
@@ -417,6 +419,13 @@ mod tests {
         let gap = r#"{"ok":{"override":false,"value":5}}"#;
         let (mut conn, _server) = pair(&format!("{output}\n{gap}\n"));
         assert_eq!(conn.tiling_width().unwrap(), 2540);
+    }
+
+    #[test]
+    fn screen_without_focused_output_is_an_error() {
+        let (mut conn, _server) = pair("{\"event\":\"submap\",\"data\":null}\n{\"ok\":[]}\n");
+        let err = conn.screen().unwrap_err();
+        assert_eq!(err.to_string(), "no focused output");
     }
 
     #[test]

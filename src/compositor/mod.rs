@@ -125,12 +125,15 @@ pub fn frame_at(hz: f64) -> Duration {
     Duration::from_secs_f64(1.0 / hz.clamp(30.0, 500.0))
 }
 
-/// A line, its bytes not UTF-8 replaced (an X11 title may be Latin-1); None at
-/// the end.
-pub fn read_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
+/// A line, its bytes not UTF-8 replaced (an X11 title may be Latin-1); at the
+/// end, an error naming the connection `who`.
+pub fn read_line(reader: &mut impl BufRead, who: &str) -> io::Result<String> {
     let mut bytes = Vec::new();
     if reader.read_until(b'\n', &mut bytes)? == 0 {
-        return Ok(None);
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("{who} closed the connection"),
+        ));
     }
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
