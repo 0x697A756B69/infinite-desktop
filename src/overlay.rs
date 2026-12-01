@@ -18,7 +18,8 @@ use wayland_client::backend::WaylandError;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::wl_shm::{self, Format};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm_pool};
-use wayland_client::protocol::{wl_region, wl_subcompositor, wl_subsurface, wl_surface};
+use wayland_client::protocol::{wl_pointer, wl_region, wl_seat, wl_subcompositor};
+use wayland_client::protocol::{wl_subsurface, wl_surface};
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, EventQueue};
 use wayland_client::{QueueHandle, WEnum};
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -63,6 +64,8 @@ pub struct Overlay {
     images: Arc<Vec<Image>>,
     last: f64, // the scale of the last frame
     sharp: Sharp,
+    /// The window held by the mouse: it stays where it is while the rest moves.
+    held: Option<usize>,
 }
 
 /// The thumbnails made at the very size they show while the zoom rests:
@@ -81,6 +84,7 @@ struct Globals {
     toplevels: sources::ExtForeignToplevelImageCaptureSourceManagerV1,
     copy: copy::ExtImageCopyCaptureManagerV1,
     effects: Option<effects::ExtBackgroundEffectManagerV1>, // the compositor's blur
+    _seat: Option<wl_seat::WlSeat>, // for the pointer, the one held still by the pan
 }
 
 /// A window's snapshot and where the window is on the canvas, relative to the screen.
@@ -89,6 +93,8 @@ struct Thumb {
     sub: wl_subsurface::WlSubsurface,
     viewport: wp_viewport::WpViewport,
     rect: [f64; 4],
+    window: usize, // its index in the captured windows
+    image: usize,  // its index in `images`
     /// The snapshot at full size and halved down to 1/16, like a game's mipmaps:
     /// the compositor never shrinks one more than twice, which would make text
     /// shimmer. Each with its size, margin left out.
@@ -119,6 +125,8 @@ struct State {
     configured: Option<u32>,
     shown: bool, // the last frame is on screen: like a game, draw only then
     blur: bool,  // the compositor blurs behind surfaces that ask
+    pointer: Option<wl_pointer::WlPointer>,
+    at: Option<(f64, f64)>, // where the pointer is on the view, if on it
 }
 
 impl Overlay {
@@ -141,6 +149,7 @@ impl Overlay {
             toplevels: globals.bind(qh, 1..=1, ()).map_err(bind_err)?,
             copy: globals.bind(qh, 1..=1, ()).map_err(bind_err)?,
             effects: globals.bind(qh, 1..=1, ()).ok(),
+            _seat: globals.bind(qh, 1..=1, ()).ok(),
         };
         let surface = found.compositor.create_surface(qh, ());
         let layer = layers.get_layer_surface(
@@ -188,6 +197,7 @@ impl Overlay {
             images: Arc::default(),
             last: 1.0,
             sharp: Sharp::None,
+            held: None,
         };
         overlay.cover(&overlay.background.clone())?;
         Ok(overlay)
@@ -294,12 +304,12 @@ impl Overlay {
                 })
                 .collect();
             let mut prepared = Vec::new();
-            for (shade, thumb) in jobs {
+            for (i, (shade, thumb)) in jobs.into_iter().enumerate() {
                 if let Some(shade) = shade {
-                    prepared.push((shade.join().expect("a shadow panicked"), None));
+                    prepared.push((shade.join().expect("a shadow panicked"), None, i));
                 }
                 let corners = Some((decoration.rounding, decoration.power));
-                prepared.push((thumb.join().expect("a thumbnail panicked")?, corners));
+                prepared.push((thumb.join().expect("a thumbnail panicked")?, corners, i));
             }
             io::Result::Ok(prepared)
         })?;
@@ -314,9 +324,11 @@ impl Overlay {
                 rect,
             },
             corners,
+            window,
         ) in prepared
         {
-            let thumb = self.thumb(vec![(padded, image.1, image.2)], rect, corners)?;
+            let levels = vec![(padded, image.1, image.2)];
+            let thumb = self.thumb(levels, rect, corners, window)?;
             self.thumbs.push(thumb);
             full.push(image);
         }
@@ -358,11 +370,18 @@ impl Overlay {
         prepared: Levels,
         rect: [f64; 4],
         corners: Option<(f64, f64)>,
+        window: usize,
     ) -> io::Result<Thumb> {
         let qh = &self.queue.handle();
         let levels = self.buffers(prepared)?;
         let surface = self.globals.compositor.create_surface(qh, ());
+        // the pointer goes through to the view, which says where it is
+        let region = self.globals.compositor.create_region(qh, ());
+        surface.set_input_region(Some(&region));
+        region.destroy();
         Ok(Thumb {
+            window,
+            image: self.thumbs.len(),
             corners,
             sub: self
                 .globals
@@ -379,6 +398,7 @@ impl Overlay {
     /// The snapshots at their place, see-through around them, sent without
     /// waiting: the windows hide in the same frame, never shown twice.
     pub fn show(&mut self) -> io::Result<()> {
+        self.surface.set_input_region(None); // the pointer, held still by the pan, on it
         self.surface.attach(Some(&self.background), 0, 0);
         self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         self.frame(1.0, 0, 0)
@@ -411,12 +431,50 @@ impl Overlay {
         frame.capture();
     }
 
-    /// Moves the snapshots by `dx`, `dy` on the screen, for the next frame.
+    /// Moves the snapshots by `dx`, `dy` on the screen, for the next frame,
+    /// but the one held.
     pub fn shift(&mut self, dx: i32, dy: i32) {
-        for t in &mut self.thumbs {
+        for t in self
+            .thumbs
+            .iter_mut()
+            .filter(|t| Some(t.window) != self.held)
+        {
             t.rect[0] += f64::from(dx);
             t.rect[1] += f64::from(dy);
         }
+    }
+
+    /// The window under the pointer at `scale`, the topmost.
+    pub fn pick(&self, scale: f64) -> Option<usize> {
+        let center = (
+            f64::from(self.screen.w) / 2.0,
+            f64::from(self.screen.h) / 2.0,
+        );
+        let windows = self.thumbs.iter().filter(|t| t.corners.is_some());
+        hit(
+            windows.map(|t| (t.window, t.rect)),
+            self.state.at?,
+            center,
+            scale,
+        )
+    }
+
+    /// Holds `window`, on top of the others, or lets it go.
+    pub fn hold(&mut self, window: Option<usize>) {
+        self.held = window;
+        let Some(window) = window else { return };
+        // its shadow then itself, after the others, in their order
+        let (mut held, others): (Vec<_>, Vec<_>) =
+            self.thumbs.drain(..).partition(|t| t.window == window);
+        self.thumbs = others;
+        if let Some(top) = self.thumbs.last() {
+            let mut below = top.surface.clone();
+            for t in &held {
+                t.sub.place_above(&below);
+                below = t.surface.clone();
+            }
+        }
+        self.thumbs.append(&mut held);
     }
 
     /// While `scale` rests, makes the sharp thumbnails meanwhile, then shows
@@ -438,13 +496,14 @@ impl Overlay {
                 let rects: Vec<_> = self
                     .thumbs
                     .iter()
-                    .map(|t| t.corners.map(|_| t.rect))
+                    .map(|t| t.corners.map(|_| (t.image, t.rect)))
                     .collect();
                 let screen = (self.screen.w, self.screen.h);
                 let (tx, rx) = mpsc::channel();
                 std::thread::spawn(move || {
-                    let sharp = par_map(images.iter().zip(&rects), |(image, &rect)| {
-                        sharp(image, rect?, center, scale, screen)
+                    let sharp = par_map(&rects, |&rect| {
+                        let (image, rect) = rect?;
+                        sharp(&images[image], rect, center, scale, screen)
                     });
                     let _ = tx.send(sharp); // none when the zoom moved on
                 });
@@ -503,7 +562,8 @@ impl Overlay {
             self.smaller = None;
             for (i, levels) in smaller.into_iter().enumerate() {
                 let buffers = self.buffers(levels)?;
-                self.thumbs[i].levels.extend(buffers);
+                let t = self.thumbs.iter_mut().find(|t| t.image == i);
+                t.expect("one thumbnail per image").levels.extend(buffers);
             }
         }
         if self.rest(scale, dx, dy, center)? {
@@ -669,6 +729,22 @@ fn place(rect: [f64; 4], center: (f64, f64), scale: f64) -> ([i32; 4], [f64; 4])
         [x0, y0, x1 - x0, y1 - y0].map(|v| v as i32),
         [x0 - left, y0 - top, x1 - x0, y1 - y0].map(|v| v / scale),
     )
+}
+
+/// Which of `windows`, bottom first, each with its `rect` on the screen, is
+/// under `point` once zoomed by `scale` around `center`: the topmost.
+fn hit(
+    windows: impl DoubleEndedIterator<Item = (usize, [f64; 4])>,
+    point: (f64, f64),
+    center: (f64, f64),
+    scale: f64,
+) -> Option<usize> {
+    let x = center.0 + (point.0 - center.0) / scale;
+    let y = center.1 + (point.1 - center.1) / scale;
+    windows
+        .rev()
+        .find(|(_, [rx, ry, w, h])| (*rx..rx + w).contains(&x) && (*ry..ry + h).contains(&y))
+        .map(|(i, _)| i)
 }
 
 /// `dest` and its `source` cut to the `screen`: a compositor may squeeze a
@@ -1170,6 +1246,53 @@ impl Dispatch<frame::ExtImageCopyCaptureFrameV1, usize> for State {
     }
 }
 
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(
+        state: &mut State,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<State>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(c),
+        } = event
+        {
+            if c.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+}
+
+/// Only the view takes the pointer: where it is is where it is on the screen.
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(
+        state: &mut State,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => state.at = Some((surface_x, surface_y)),
+            wl_pointer::Event::Leave { .. } => state.at = None,
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<wl_callback::WlCallback, ()> for State {
     fn event(
         state: &mut State,
@@ -1331,6 +1454,20 @@ mod tests {
             8, 10, 20, 255,  0, 10, 24, 255,  9, 9, 9, 9,
         ];
         assert_eq!(half(&pixels, 3, 2), [3, 10, 21, 255], "odd column dropped");
+    }
+
+    #[test]
+    fn hit_finds_the_topmost_window_where_the_zoom_puts_it() {
+        let windows = [
+            (0, [0.0, 0.0, 100.0, 100.0]),
+            (1, [50.0, 0.0, 100.0, 100.0]),
+        ];
+        let at = |point, scale| hit(windows.into_iter(), point, (100.0, 50.0), scale);
+        assert_eq!(at((75.0, 50.0), 1.0), Some(1), "the one on top");
+        assert_eq!(at((25.0, 50.0), 1.0), Some(0));
+        // at half the size, x 0..200 shows over 50..150
+        assert_eq!(at((60.0, 50.0), 0.5), Some(0));
+        assert_eq!(at((40.0, 50.0), 0.5), None);
     }
 
     #[test]

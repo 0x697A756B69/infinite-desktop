@@ -288,8 +288,12 @@ fn gesture(
                         (target, fitting) = (z.fit, false);
                     }
                     (z.scale, z.speed) = logic::ease(z.scale, target, z.speed, dt.as_secs_f64());
+                    z.hold(mods.btn);
                     z.overlay.frame(z.scale, dx, dy)?;
                     z.moved = (z.moved.0 + dx, z.moved.1 + dy);
+                    if let Some(i) = z.held {
+                        z.kept[i] = (z.kept[i].0 - dx, z.kept[i].1 - dy);
+                    }
                     if z.scale == 1.0 {
                         if let Some(z) = zoom.take() {
                             z.close(c)?;
@@ -341,6 +345,10 @@ struct Zoom {
     moved: (i32, i32),       // by the pan meanwhile
     focused: Option<String>, // given back at the end
     fit: f64,                // the scale that shows every window
+    /// The one of `hidden` held by the mouse: the pan moves the others.
+    held: Option<usize>,
+    kept: Vec<(i32, i32)>, // per hidden window, how much less the pan moved it
+    down: bool,            // the button, at the last frame
 }
 
 /// The floating windows of the active workspace, the focused one last, the
@@ -474,9 +482,12 @@ impl Ahead {
             scale: 1.0,
             speed: 0.0,
             fit: logic::fit(&windows, c.screen()?),
+            kept: vec![(0, 0); windows.len()],
             hidden: windows.into_iter().map(|w| w.id).collect(),
             moved: (0, 0),
             focused,
+            held: None,
+            down: true, // a button already down holds nothing
         }))
     }
 }
@@ -508,11 +519,32 @@ impl Zoom {
         Ok(zoom)
     }
 
+    /// Holds the window under the pointer when the button goes down, the
+    /// focus going to it, and lets it go when the button comes up.
+    fn hold(&mut self, down: bool) {
+        if down && !self.down {
+            self.held = self.overlay.pick(self.scale);
+            if let Some(i) = self.held {
+                self.focused = Some(self.hidden[i].clone());
+                self.overlay.hold(self.held);
+            }
+        } else if !down && self.held.is_some() {
+            self.held = None;
+            self.overlay.hold(None);
+        }
+        self.down = down;
+    }
+
     /// Brings the real windows back over the view, where the pan took it
     /// meanwhile, with the focus; the view goes right after.
     fn close(mut self, c: &mut dyn Compositor) -> io::Result<()> {
         let hidden = std::mem::take(&mut self.hidden); // tried once
-        logged(unhide(c, &hidden, self.moved, self.focused.take()))?;
+        let kept: Vec<_> = hidden
+            .iter()
+            .zip(&self.kept)
+            .map(|(id, &kept)| (id, kept))
+            .collect();
+        logged(unhide(c, &hidden, self.moved, &kept, self.focused.take()))?;
         Ok(())
     }
 }
@@ -520,8 +552,8 @@ impl Zoom {
 impl Drop for Zoom {
     fn drop(&mut self) {
         if !self.hidden.is_empty() {
-            let shown =
-                compositor::open().and_then(|mut c| unhide(&mut *c, &self.hidden, (0, 0), None));
+            let shown = compositor::open()
+                .and_then(|mut c| unhide(&mut *c, &self.hidden, (0, 0), &[], None));
             if let Err(e) = shown {
                 eprintln!("infinite-desktop: windows left hidden: {e}");
             }
@@ -531,12 +563,14 @@ impl Drop for Zoom {
 
 /// Brings back those of `hidden` still there and still away: one closed
 /// meanwhile would fail the others. The floating windows of the active
-/// workspace move by `pan` too, and `focus` gets the focus back, in the same
-/// frame: a window focused a frame late flickers from inactive to active.
+/// workspace move by `pan` too, less what `kept` says, and `focus` gets the focus
+/// back, in the same frame: a window focused a frame late flickers from
+/// inactive to active.
 fn unhide(
     c: &mut dyn Compositor,
     hidden: &[String],
     pan: (i32, i32),
+    kept: &[(&String, (i32, i32))],
     focus: Option<String>,
 ) -> io::Result<()> {
     // no pan rather than windows left hidden
@@ -547,7 +581,15 @@ fn unhide(
         .filter_map(|w| {
             let away = w.x >= HIDE / 2 && hidden.contains(&w.id);
             let panned = w.floating && !w.fullscreen && Some(&w.workspace) == workspace.as_ref();
-            let (dx, dy) = if panned { pan } else { (0, 0) };
+            let (kx, ky) = kept
+                .iter()
+                .find(|(id, _)| **id == w.id)
+                .map_or((0, 0), |(_, k)| *k);
+            let (dx, dy) = if panned {
+                (pan.0 + kx, pan.1 + ky)
+            } else {
+                (0, 0)
+            };
             let dx = dx - if away { HIDE } else { 0 };
             ((dx, dy) != (0, 0)).then_some(Action::MoveBy {
                 window: w.id,
@@ -602,7 +644,7 @@ fn restore() {
         // those a daemon killed while zoomed out left away
         if let Ok(hidden) = runtime_path(HIDDEN_FILE).and_then(fs::read_to_string) {
             let hidden: Vec<String> = hidden.lines().map(String::from).collect();
-            let _ = unhide(&mut *c, &hidden, (0, 0), None);
+            let _ = unhide(&mut *c, &hidden, (0, 0), &[], None);
         }
     }
 }
