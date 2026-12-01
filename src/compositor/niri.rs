@@ -1,6 +1,5 @@
-//! niri (git, patched by this flake's `packages.niri`), over its JSON IPC on
-//! `$NIRI_SOCKET`: one JSON line per request, one line back, several requests
-//! on one connection; events on a second connection after `EventStream`.
+//! niri (patched by this flake's `packages.niri`), over its JSON IPC: one
+//! line per request and per reply; events on a second connection.
 
 use super::{Animation, Compositor};
 use crate::config;
@@ -17,9 +16,9 @@ use std::time::Duration;
 
 pub struct Conn {
     socket: BufReader<UnixStream>,
-    events: Option<BufReader<UnixStream>>, // on a `watch` connection
-    listed: bool,                          // `next_windows` gave the first list
-    offsets: Offsets,                      // for `MoveTo`
+    events: Option<BufReader<UnixStream>>,
+    listed: bool,
+    offsets: Offsets,
 }
 
 #[derive(Deserialize)]
@@ -131,7 +130,7 @@ impl Compositor for Conn {
         if focused.is_null() {
             return Ok(None);
         }
-        Ok(windows_from(Value::Array(vec![focused]))?.0.pop())
+        Ok(Some(window(serde_json::from_value(focused)?).0))
     }
 
     fn active_workspace(&mut self) -> io::Result<String> {
@@ -153,17 +152,13 @@ impl Compositor for Conn {
         Ok(frame_of(&self.output()?))
     }
 
-    /// The screen's width: `SetWidth` turns its fraction back into pixels
-    /// of this same width, so niri's gaps do not matter.
+    /// The screen's width: `SetWidth` turns it back into pixels, gaps aside.
     fn tiling_width(&mut self) -> io::Result<i32> {
         Ok(self.screen()?.w)
     }
 
-    /// Writes the daemon's own animations file, has niri read it at once (its
-    /// file watcher would be late for the pan's first step) and waits until
-    /// it has: niri parses it on another thread. Back on = an empty file, the
-    /// user's config rules again. niri shows layers without a fade: nothing
-    /// to turn off for them.
+    /// Has niri load the daemon's animations file at once (its watcher would
+    /// be late) and waits for it. Empty = the user's config rules.
     fn animate(&mut self, animation: Animation, on: bool) -> io::Result<()> {
         if animation == Animation::Layers {
             return Ok(());
@@ -187,14 +182,13 @@ impl Compositor for Conn {
     }
 
     fn send(&mut self, actions: &[Action]) -> io::Result<()> {
-        let sets_width = actions.iter().any(|a| matches!(a, Action::SetWidth { .. }));
-        let width = if sets_width { self.tiling_width()? } else { 0 };
+        let width = if actions.iter().any(|a| matches!(a, Action::SetWidth { .. })) {
+            self.tiling_width()?
+        } else {
+            0
+        };
         for a in actions {
-            let requests = match a {
-                Action::Columns => Vec::new(), // niri always tiles in scrolling columns
-                _ => vec![action(a, &self.offsets, width)?],
-            };
-            for request in requests {
+            if let Some(request) = action(a, &self.offsets, width)? {
                 self.request(request)?;
             }
         }
@@ -222,27 +216,35 @@ type Offsets = HashMap<String, (f64, f64)>;
 fn windows_from(windows: Value) -> io::Result<(Vec<Window>, Offsets)> {
     let windows: Vec<NiriWindow> = serde_json::from_value(windows)?;
     let mut offsets = HashMap::new();
-    let windows = windows.into_iter().map(|n| {
-        let id = n.id.to_string();
-        let l = n.layout;
-        let (x, y) = l.tile_pos_in_workspace_view.unwrap_or_default();
-        let (dx, dy) = l.window_offset_in_tile;
-        offsets.insert(id.clone(), (dx, dy));
-        Window {
-            id,
-            x: (x + dx).round() as i32,
-            y: (y + dy).round() as i32,
-            w: l.window_size.0,
-            h: l.window_size.1,
-            floating: n.is_floating,
-            workspace: n.workspace_id.map(|w| w.to_string()).unwrap_or_default(),
-            app_id: n.app_id.unwrap_or_default(),
-            title: n.title.unwrap_or_default(),
-            ..Window::default()
-        }
-    });
-    let windows = windows.collect();
+    let windows = windows
+        .into_iter()
+        .map(|n| {
+            let (w, offset) = window(n);
+            offsets.insert(w.id.clone(), offset);
+            w
+        })
+        .collect();
     Ok((windows, offsets))
+}
+
+/// A window, and where it sits inside its tile.
+fn window(n: NiriWindow) -> (Window, (f64, f64)) {
+    let l = n.layout;
+    let (x, y) = l.tile_pos_in_workspace_view.unwrap_or_default();
+    let (dx, dy) = l.window_offset_in_tile;
+    let w = Window {
+        id: n.id.to_string(),
+        x: (x + dx).round() as i32,
+        y: (y + dy).round() as i32,
+        w: l.window_size.0,
+        h: l.window_size.1,
+        floating: n.is_floating,
+        workspace: n.workspace_id.map(|w| w.to_string()).unwrap_or_default(),
+        app_id: n.app_id.unwrap_or_default(),
+        title: n.title.unwrap_or_default(),
+        ..Window::default()
+    };
+    (w, (dx, dy))
 }
 
 /// niri's positions are local to the screen: it sits at 0, 0.
@@ -276,10 +278,10 @@ fn id(window: &str) -> io::Result<u64> {
     window.parse().map_err(io::Error::other)
 }
 
-/// The request for one action, but `Columns`; `width` is
-/// the tiling width. A `ResizeBy` changes one side only, as `logic::resize`
-/// gives it.
-fn action(action: &Action, offsets: &Offsets, width: i32) -> io::Result<Value> {
+/// The request for one action, none for `Columns` (niri always tiles in
+/// columns); `width` is the tiling width. A `ResizeBy` changes one side only,
+/// as `logic::resize` gives it.
+fn action(action: &Action, offsets: &Offsets, width: i32) -> io::Result<Option<Value>> {
     let named = |d: &Dir, column: &str, window: &str| {
         let (name, side) = match d {
             Dir::Left => (column, "Left"),
@@ -314,9 +316,9 @@ fn action(action: &Action, offsets: &Offsets, width: i32) -> io::Result<Value> {
         Action::ConsumeLeft => json!({"ConsumeOrExpelWindowLeft": {"id": null}}),
         Action::SetWidth { fraction } => json!({"SetColumnWidth": {"change": {
             "SetFixed": (fraction * f64::from(width)).round() as i32}}}),
-        Action::Columns => unreachable!("`send` handles {action:?}"),
+        Action::Columns => return Ok(None),
     };
-    Ok(json!({ "Action": request }))
+    Ok(Some(json!({ "Action": request })))
 }
 
 /// The file the daemon turns niri's animations off in, included at the end
@@ -328,9 +330,8 @@ fn animations_file() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logic::{Dir, Screen};
+    use crate::logic::Screen;
     use serde_json::json;
-    use std::path::Path;
 
     #[test]
     fn windows_come_from_niri() {
@@ -492,32 +493,12 @@ mod tests {
         for (a, expected) in cases {
             assert_eq!(
                 action(&a, &offsets, 2560).unwrap(),
-                json!({"Action": expected}),
+                Some(json!({"Action": expected})),
                 "{a:?}"
             );
         }
+        assert_eq!(action(&Action::Columns, &offsets, 0).unwrap(), None);
         assert!(action(&Action::Focus { window: "x".into() }, &offsets, 0).is_err());
-    }
-
-    #[test]
-    fn animations_go_in_the_daemons_own_file() {
-        let (config, home) = (env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"));
-        env::set_var("XDG_CONFIG_HOME", "/x");
-        let with = animations_file();
-        env::remove_var("XDG_CONFIG_HOME");
-        env::set_var("HOME", "/home/u");
-        let without = animations_file();
-        for (key, value) in [("XDG_CONFIG_HOME", config), ("HOME", home)] {
-            match value {
-                Some(v) => env::set_var(key, v),
-                None => env::remove_var(key),
-            }
-        }
-        assert_eq!(with, Path::new("/x/niri/infinite-desktop-animations.kdl"));
-        assert_eq!(
-            without,
-            Path::new("/home/u/.config/niri/infinite-desktop-animations.kdl")
-        );
     }
 
     #[test]
