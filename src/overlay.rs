@@ -6,6 +6,7 @@
 
 use crate::compositor::{Decoration, Shadow};
 use crate::logic::{Screen, Window};
+use std::env;
 use std::ffi::c_char;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
@@ -22,6 +23,7 @@ use wayland_client::protocol::{wl_pointer, wl_region, wl_seat, wl_subcompositor}
 use wayland_client::protocol::{wl_subsurface, wl_surface};
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, EventQueue};
 use wayland_client::{QueueHandle, WEnum};
+use wayland_cursor::CursorTheme;
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1 as effects, ext_background_effect_surface_v1 as effect,
 };
@@ -66,6 +68,18 @@ pub struct Overlay {
     sharp: Sharp,
     /// The window held by the mouse: it stays where it is while the rest moves.
     held: Option<usize>,
+    conn: Connection,
+    /// The cursor drawn by the view itself, from the user's theme.
+    cursor: Option<Cursor>,
+}
+
+/// A copy of the cursor, on top of the thumbnails, where the view puts it:
+/// the real one, held still or walked by the daemon, is hidden over the view.
+struct Cursor {
+    _theme: CursorTheme, // owns the image
+    _surface: wl_surface::WlSurface,
+    sub: wl_subsurface::WlSubsurface,
+    hotspot: (i32, i32),
 }
 
 /// The thumbnails made at the very size they show while the zoom rests:
@@ -127,6 +141,8 @@ struct State {
     blur: bool,  // the compositor blurs behind surfaces that ask
     pointer: Option<wl_pointer::WlPointer>,
     at: Option<(f64, f64)>, // where the pointer is on the view, if on it
+    entered: Option<u32>,   // the serial of the pointer coming onto the view
+    hide: bool,             // no cursor over the view
 }
 
 impl Overlay {
@@ -198,6 +214,8 @@ impl Overlay {
             last: 1.0,
             sharp: Sharp::None,
             held: None,
+            conn,
+            cursor: None,
         };
         overlay.cover(&overlay.background.clone())?;
         Ok(overlay)
@@ -457,6 +475,98 @@ impl Overlay {
             center,
             scale,
         )
+    }
+
+    /// Draws the cursor itself from now on, on top, at `cursor_to`; the real
+    /// one is hidden over the view, from when the compositor says it is on it.
+    pub fn own_cursor(&mut self) -> io::Result<()> {
+        self.state.hide = true;
+        if let (Some(pointer), Some(serial)) = (&self.state.pointer, self.state.entered) {
+            pointer.set_cursor(serial, None, 0, 0);
+        }
+        let size = env::var("XCURSOR_SIZE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(24);
+        let mut theme = CursorTheme::load(&self.conn, self.globals.shm.clone(), size)
+            .map_err(io::Error::other)?;
+        let name = if theme.get_cursor("default").is_some() {
+            "default"
+        } else {
+            "left_ptr"
+        };
+        let image = &theme
+            .get_cursor(name)
+            .ok_or_else(|| io::Error::other("no cursor in the theme"))?[0];
+        let (hx, hy) = image.hotspot();
+        let qh = &self.queue.handle();
+        let surface = self.globals.compositor.create_surface(qh, ());
+        let sub = (self.globals.subcompositor).get_subsurface(&surface, &self.surface, qh, ());
+        let region = self.globals.compositor.create_region(qh, ());
+        surface.set_input_region(Some(&region)); // the view's pointer, not its own
+        region.destroy();
+        if let Some(top) = self.thumbs.last() {
+            sub.place_above(&top.surface);
+        }
+        surface.attach(Some(image), 0, 0);
+        surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        surface.commit();
+        let hotspot = (
+            i32::try_from(hx).unwrap_or(0),
+            i32::try_from(hy).unwrap_or(0),
+        );
+        self.cursor = Some(Cursor {
+            _theme: theme,
+            _surface: surface,
+            sub,
+            hotspot,
+        });
+        self.queue.flush().map_err(io::Error::other)
+    }
+
+    /// Where the drawn cursor points, from the next frame.
+    pub fn cursor_to(&mut self, (x, y): (f64, f64)) {
+        if let Some(c) = &self.cursor {
+            let at = (x.round() as i32, y.round() as i32);
+            c.sub.set_position(at.0 - c.hotspot.0, at.1 - c.hotspot.1);
+        }
+    }
+
+    /// Moves `window` on the canvas, alone.
+    pub fn move_window(&mut self, window: usize, dx: f64, dy: f64) {
+        for t in self.thumbs.iter_mut().filter(|t| t.window == window) {
+            t.rect[0] += dx;
+            t.rect[1] += dy;
+        }
+    }
+
+    /// Where the real pointer is on the view, once the compositor has said.
+    pub fn pointer(&self) -> Option<(f64, f64)> {
+        self.state.at
+    }
+
+    /// Where `window` shows at scale 1.
+    pub fn rect(&self, window: usize) -> Option<[f64; 4]> {
+        self.thumbs
+            .iter()
+            .find(|t| t.window == window && t.corners.is_some())
+            .map(|t| t.rect)
+    }
+
+    /// The middle of the screen, which the zoom goes around.
+    pub fn center(&self) -> (f64, f64) {
+        (
+            f64::from(self.screen.w) / 2.0,
+            f64::from(self.screen.h) / 2.0,
+        )
+    }
+
+    /// Shifts the whole canvas, the held window too.
+    pub fn slide(&mut self, dx: f64, dy: f64) {
+        for t in &mut self.thumbs {
+            t.rect[0] += dx;
+            t.rect[1] += dy;
+        }
     }
 
     /// Holds `window`, on top of the others, or lets it go.
@@ -1270,7 +1380,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(
         state: &mut State,
-        _: &wl_pointer::WlPointer,
+        pointer: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
@@ -1280,9 +1390,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             wl_pointer::Event::Enter {
                 surface_x,
                 surface_y,
+                serial,
                 ..
+            } => {
+                state.entered = Some(serial);
+                if state.hide {
+                    pointer.set_cursor(serial, None, 0, 0);
+                }
+                state.at = Some((surface_x, surface_y));
             }
-            | wl_pointer::Event::Motion {
+            wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
                 ..

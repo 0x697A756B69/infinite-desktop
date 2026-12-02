@@ -1,11 +1,12 @@
 use serde::Deserialize;
 use std::ffi::{c_char, c_ulong, CString};
-use std::fs::{self, File};
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;
 pub const REL_X: u16 = 0;
@@ -77,6 +78,11 @@ pub fn scan() -> Vec<(PathBuf, Kind)> {
         let Some(name) = name.to_str().filter(|n| n.starts_with("event")) else {
             continue;
         };
+        // our own mouse: grabbed, its click would never reach the compositor
+        let own = fs::read_to_string(entry.path().join("device/name"));
+        if own.is_ok_and(|n| n.trim() == CLICKER_NAME) {
+            continue;
+        }
         let caps = entry.path().join("device/capabilities");
         let read = |f| fs::read_to_string(caps.join(f)).unwrap_or_default();
         if let Some(kind) = classify(&read("key"), &read("rel")) {
@@ -121,6 +127,76 @@ pub fn grab(device: &File, on: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+const CLICKER_NAME: &str = "infinite-desktop click";
+
+/// A mouse of our own, made once: its click ends the compositor's drag of a
+/// window once the real mouse is grabbed, since the compositor never sees that
+/// one's button come up. A click of the same mouse would be ignored by libinput,
+/// for a button it never saw go down.
+pub struct Clicker(File);
+
+impl Clicker {
+    pub fn new() -> io::Result<Clicker> {
+        const UI_SET_EVBIT: c_ulong = 0x4004_5564;
+        const UI_SET_KEYBIT: c_ulong = 0x4004_5565;
+        const UI_SET_RELBIT: c_ulong = 0x4004_5566;
+        const UI_DEV_CREATE: c_ulong = 0x5501;
+        const BUS_VIRTUAL: u16 = 6;
+        let mut file = OpenOptions::new().write(true).open("/dev/uinput")?;
+        let fd = file.as_raw_fd();
+        // a pointer for libinput: its button then counts as the mouse's
+        for (request, bit) in [
+            (UI_SET_EVBIT, EV_KEY),
+            (UI_SET_KEYBIT, BTN_LEFT),
+            (UI_SET_EVBIT, EV_REL),
+            (UI_SET_RELBIT, REL_X),
+            (UI_SET_RELBIT, REL_Y),
+        ] {
+            // SAFETY: the fd stays open as long as `file`; these take an int.
+            if unsafe { ioctl(fd, request, i32::from(bit)) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // struct uinput_user_dev: name[80], then bustype, vendor, product and
+        // version, ff_effects_max, and four arrays of 64 ints for the axes
+        let mut dev = [0u8; 80 + 8 + 4 + 4 * 64 * 4];
+        dev[..CLICKER_NAME.len()].copy_from_slice(CLICKER_NAME.as_bytes());
+        dev[80..82].copy_from_slice(&BUS_VIRTUAL.to_ne_bytes());
+        file.write_all(&dev)?;
+        // SAFETY: as above; UI_DEV_CREATE takes no argument.
+        if unsafe { ioctl(fd, UI_DEV_CREATE) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Clicker(file)) // gone with the fd
+    }
+
+    /// Moves the pointer by `value` along `axis`, REL_X or REL_Y.
+    pub fn nudge(&mut self, axis: u16, value: i32) -> io::Result<()> {
+        let mut events = event(EV_REL, axis, value).to_vec();
+        events.extend(event(EV_SYN, 0, 0));
+        self.0.write_all(&events)
+    }
+
+    /// The left button down and up, where the pointer is.
+    pub fn click(&mut self) -> io::Result<()> {
+        let mut events = Vec::new();
+        for value in [1, 0] {
+            events.extend(event(EV_KEY, BTN_LEFT, value));
+            events.extend(event(EV_SYN, 0, 0));
+        }
+        self.0.write_all(&events)
+    }
+}
+
+/// The time left at zero: the kernel stamps it.
+fn event(ty: u16, code: u16, value: i32) -> [u8; 24] {
+    let mut buf = [0u8; 24];
+    buf[16..18].copy_from_slice(&ty.to_ne_bytes());
+    buf[18..20].copy_from_slice(&code.to_ne_bytes());
+    buf[20..24].copy_from_slice(&value.to_ne_bytes());
+    buf
 }
 
 // struct input_event on 64-bit systems: 16 bytes of timeval, then type, code, value.

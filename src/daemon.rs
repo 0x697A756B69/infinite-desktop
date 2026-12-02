@@ -21,6 +21,32 @@ const SETTLE: Duration = Duration::from_millis(200); // udev sets mode, group, A
 /// How far right the real windows wait while the zoomed-out view shows: off
 /// screen but on their workspace, which a bar would otherwise see empty.
 const HIDE: i32 = 100_000;
+/// A dragged window zooms the view out once the pointer is stuck at the edge
+/// of the screen for that much mouse motion: the window stops, the mouse goes on.
+const STUCK: i32 = 8;
+/// For at least that many frames of motion: the compositor may move the window
+/// a frame late.
+const LAG: u32 = 3;
+/// How far pushing on into the edge zooms out at most, in octaves, and how
+/// much mouse motion gets two thirds of it: an elastic band, never a wall. The
+/// wheel goes past it: all the windows would often be too far.
+const PUSH_OCTAVES: f64 = 2.0;
+const PUSH_GIVE: f64 = 300.0;
+/// Half-life, in seconds, of the spring the scale follows the push with: it
+/// smooths the jitter of the mouse, too short to feel late.
+const PUSH_FOLLOW: f64 = 0.05;
+/// Half-life, in seconds, of the spring that glides the held window, zoomed
+/// out, back into its free zone or to the middle of the screen.
+const TRACK: f64 = 0.12;
+/// The free zone of the held window, zoomed out, around the middle of the
+/// screen: that share of the half screen per axis. See `logic::follow`.
+const ZONE: f64 = 0.6;
+/// Seconds the mouse rests before the held window goes back to the middle.
+const REST: f64 = 0.3;
+/// Of how far the real cursor still is from the drawn one, the share it is
+/// walked by each frame once the window is dropped: the compositor speeds our
+/// mouse up or down, so a little at a time, checking.
+const WALK: f64 = 0.5;
 const HIDDEN_FILE: &str = "infinite-desktop-hidden";
 const INVERT_FILE: &str = "infinite-desktop-state";
 
@@ -100,6 +126,10 @@ pub fn run(speed: f64, pan: &[Modifier], gap: i32) -> io::Result<()> {
     thread::spawn(move || watch_windows(&windows, gap));
     let mut mods = Mods::new(pan);
     let mut track = None; // a window to glide to, once the gesture is over
+                          // without it, a drag never zooms out by itself
+    let mut clicker = input::Clicker::new()
+        .map_err(|e| eprintln!("infinite-desktop: /dev/uinput: {e}"))
+        .ok();
     loop {
         match track
             .take()
@@ -123,7 +153,7 @@ pub fn run(speed: f64, pan: &[Modifier], gap: i32) -> io::Result<()> {
             }
             Err(_) => return Err(io::Error::other("input scanner stopped")),
         }
-        if let Err(e) = gesture(&rx, &mut mods, &mice, speed, &mut track) {
+        if let Err(e) = gesture(&rx, &mut mods, &mice, &mut clicker, speed, &mut track) {
             eprintln!("infinite-desktop: {e}");
             restore();
         }
@@ -183,14 +213,27 @@ fn gesture(
     rx: &Receiver<Msg>,
     mods: &mut Mods,
     mice: &Mice,
+    clicker: &mut Option<input::Clicker>,
     speed: f64,
     track: &mut Option<String>,
 ) -> io::Result<()> {
     let c = &mut *compositor::open()?;
+    // zoomed out by a drag pushed at the edge, till the button comes up
+    let (mut auto, mut auto_tried) = (false, false);
+    let (mut depth, mut extra) = (0.0, 0.0); // the push into the edge, the wheel's octaves
+    let mut push = [0; 2]; // the edge the cursor stopped at, per axis: -1, 0 or 1
+    let mut deep = 0; // mouse motion that way since the last frame
+                      // the window dropped: the real cursor walks, hidden, to the drawn one
+    let mut walking = false;
+    let mut stuck = [0; 2]; // mouse motion the dragged window did not follow
+    let mut lagged = [0; 2]; // and for how many frames of motion: a lag is one
+    let mut was = None; // where the dragged window was at the last frame
     let inverted = runtime_path(INVERT_FILE)
         .and_then(fs::read_to_string)
         .is_ok_and(|s| s.trim() == "inverse");
     let sign = if inverted { -1.0 } else { 1.0 };
+    let mut motion = [0.0; 2]; // of the mouse on screen since the last frame, dragging zoomed out
+    let mut idle = 0.0; // how long it rested, in seconds
     let (mut pan, mut raw, mut wheel) = ([0.0; 2], [0; 2], 0);
     let mut dragged = None;
     let mut camera = logic::Camera::default();
@@ -205,7 +248,7 @@ fn gesture(
     let mut grabbed = false;
     while mods.active() || camera.moving() || zoom.is_some() {
         // a button already down when the pan starts would never come up for the compositor
-        let want = mods.pan() && (grabbed || !mods.btn);
+        let want = auto || walking || mods.pan() && (grabbed || !mods.btn);
         if want != grabbed {
             grabbed = want;
             grab(mice, want);
@@ -220,12 +263,23 @@ fn gesture(
                 if kind == Kind::Mouse && ty == EV_REL && (code == REL_X || code == REL_Y) {
                     let i = usize::from(code);
                     raw[i] += value;
-                    if mods.pan() {
+                    if auto {
+                        // the canvas goes by under the window, the other way,
+                        // as far as the window does not go with the mouse itself
+                        let scale = zoom.as_ref().map_or(1.0, |z| z.scale);
+                        pan[i] -= f64::from(value) * speed / scale;
+                        motion[i] += f64::from(value) * speed;
+                        deep += (value * push[i]).max(0);
+                    } else if mods.pan() {
                         // the canvas follows the mouse on screen, whatever the zoom
                         let scale = zoom.as_ref().map_or(1.0, |z| z.scale);
                         pan[i] += f64::from(value) * speed * sign / scale;
                     }
-                } else if kind == Kind::Mouse && ty == EV_REL && code == REL_WHEEL && mods.pan() {
+                } else if kind == Kind::Mouse
+                    && ty == EV_REL
+                    && code == REL_WHEEL
+                    && (mods.pan() || auto)
+                {
                     wheel += value;
                 }
                 continue;
@@ -237,6 +291,12 @@ fn gesture(
         next = (next + frame).max(Instant::now());
         let dt = (Instant::now() - last).min(MAX_FRAME);
         last = Instant::now();
+        let moved = std::mem::take(&mut motion);
+        idle = if moved == [0.0; 2] {
+            idle + dt.as_secs_f64()
+        } else {
+            0.0
+        };
         // the pan and the push at the edge both move windows every frame
         if !still {
             c.animate(Animation::Moves, false)?;
@@ -245,6 +305,14 @@ fn gesture(
         let actions = if mods.pan() || camera.moving() || zoom.is_some() {
             dragged = None;
             edge = logic::EdgeScroll::default();
+            (stuck, lagged, was) = ([0; 2], [0; 2], None);
+            if auto && !mods.btn {
+                // the window dropped: the view goes back, at once
+                (auto, walking) = (false, true);
+                if let Some(z) = zoom.as_mut() {
+                    z.speed = logic::launch(z.scale, 1.0);
+                }
+            }
             let (mut dx, mut dy) = camera.step(pan);
             let capturing = ahead.as_mut().is_some_and(Ahead::capturing);
             if capturing {
@@ -253,8 +321,14 @@ fn gesture(
                 camera.defer(dx, dy);
                 (dx, dy) = (0, 0);
             }
-            // zoomed out only while the keys are held
-            if !mods.pan() {
+            if auto {
+                // pushing on into the edge zooms out, the wheel on top
+                depth += f64::from(deep);
+                extra += f64::from(-wheel) / 4.0;
+                let out = logic::rubber(depth, PUSH_OCTAVES, PUSH_GIVE) + extra;
+                target = 2f64.powf(-out.clamp(0.0, 4.0));
+            } else if !mods.pan() {
+                // zoomed out only while the keys are held
                 (target, fitting) = (1.0, false);
             } else if target == 1.0 && wheel < 0 && zoom.is_none() {
                 // a notch to start, until the view knows the windows
@@ -287,17 +361,65 @@ fn gesture(
                     if fitting {
                         (target, fitting) = (z.fit, false);
                     }
-                    (z.scale, z.speed) = logic::ease(z.scale, target, z.speed, dt.as_secs_f64());
+                    let before = z.scale;
+                    (z.scale, z.speed) = if auto {
+                        // its speed carries on into the way back, once dropped
+                        let (x, v) = logic::spring(
+                            z.scale.log2(),
+                            z.speed,
+                            target.log2(),
+                            PUSH_FOLLOW,
+                            dt.as_secs_f64(),
+                        );
+                        (x.exp2(), v)
+                    } else {
+                        logic::ease(z.scale, target, z.speed, dt.as_secs_f64())
+                    };
+                    if let Some(anchor) = &mut z.anchor {
+                        // the zoom goes around the held window: it stays where it shows
+                        let center = z.overlay.center();
+                        let k = 1.0 / z.scale - 1.0 / before;
+                        let (mut dx, mut dy) =
+                            ((anchor.0 - center.0) * k, (anchor.1 - center.1) * k);
+                        // and, zoomed out, it goes with the mouse, the canvas
+                        // staying, and glides back into its zone or to the middle
+                        if z.scale < 1.0 {
+                            let dt = dt.as_secs_f64();
+                            let x = (anchor.0 + moved[0], anchor.1 + moved[1]);
+                            let to = logic::follow(x, center, ZONE, idle >= REST);
+                            let v = z.glide;
+                            let (ax, vx) = logic::spring(x.0, v.0, to.0, TRACK, dt);
+                            let (ay, vy) = logic::spring(x.1, v.1, to.1, TRACK, dt);
+                            let step = (ax - anchor.0, ay - anchor.1);
+                            (*anchor, z.glide) = ((ax, ay), (vx, vy));
+                            (dx, dy) = (dx + step.0 / z.scale, dy + step.1 / z.scale);
+                        }
+                        z.overlay.slide(dx, dy);
+                        z.slid = (z.slid.0 + dx, z.slid.1 + dy);
+                        // the cursor drawn in its middle, the real one hidden
+                        z.overlay.cursor_to(*anchor);
+                        // dropped, the real one walks there, to show up in its place
+                        let p = z.overlay.pointer().filter(|_| walking);
+                        if let (Some(p), Some(clicker)) = (p, clicker.as_mut()) {
+                            for (axis, gap) in [(REL_X, anchor.0 - p.0), (REL_Y, anchor.1 - p.1)] {
+                                let step = (gap * WALK).round() as i32;
+                                if step != 0 {
+                                    logged(clicker.nudge(axis, step))?;
+                                }
+                            }
+                        }
+                    }
                     z.hold(mods.btn);
                     z.overlay.frame(z.scale, dx, dy)?;
                     z.moved = (z.moved.0 + dx, z.moved.1 + dy);
                     if let Some(i) = z.held {
                         z.kept[i] = (z.kept[i].0 - dx, z.kept[i].1 - dy);
                     }
-                    if z.scale == 1.0 {
+                    if z.scale == 1.0 && !auto {
                         if let Some(z) = zoom.take() {
                             z.close(c)?;
                         }
+                        walking = false;
                         c.animate(Animation::Layers, true)?;
                     }
                     Vec::new()
@@ -312,17 +434,69 @@ fn gesture(
             }
             match focused {
                 Some(w) if Some(&w.id) == dragged.as_ref() => {
-                    let (dx, dy) = edge.step(&w, c.screen()?, raw, dt.as_secs_f64());
-                    shift(c, None, Some(&w.id), dx, dy)?
+                    let screen = c.screen()?;
+                    let (dx, dy) = edge.step(&w, screen, raw, dt.as_secs_f64());
+                    // the view made ahead, while the drag goes on: it shows at
+                    // once at the edge. Not where the capture moves windows.
+                    if !tried && clicker.is_some() && w.floating && c.captures_offscreen() {
+                        ahead = logged(Ahead::start(c))?;
+                        tried = true;
+                    }
+                    // the pointer stopped at the edge of the screen: the
+                    // window no longer follows the mouse that way
+                    for i in 0..2 {
+                        let moved = was.is_some_and(|(x, y)| [w.x - x, w.y - y][i] != 0);
+                        // the window lagging a frame behind, at the start of
+                        // the drag, is no edge: the cursor on it, the window
+                        // reaches the edge the cursor is at
+                        let (start, size) = [(w.x, w.w), (w.y, w.h)][i];
+                        let (low, high) = [(screen.x, screen.w), (screen.y, screen.h)][i];
+                        let reaches =
+                            raw[i] < 0 && start <= low || raw[i] > 0 && start + size >= low + high;
+                        stuck[i] = if moved || raw[i] * stuck[i] < 0 || raw[i] != 0 && !reaches {
+                            0
+                        } else {
+                            stuck[i] + raw[i]
+                        };
+                        lagged[i] = match (stuck[i], raw[i]) {
+                            (0, _) => 0,
+                            (_, 0) => lagged[i],
+                            _ => lagged[i] + 1,
+                        };
+                    }
+                    was = Some((w.x, w.y));
+                    let at_edge = (0..2).any(|i| stuck[i].abs() >= STUCK && lagged[i] >= LAG);
+                    let ready = clicker.as_mut().filter(|_| !auto_tried && w.floating);
+                    match ready.filter(|_| at_edge) {
+                        Some(clicker) => {
+                            auto_tried = true; // a failure is not retried every frame
+                            match snatch(c, mice, clicker, &w.id, ahead.take()) {
+                                Ok(z) => {
+                                    zoom = Some(z);
+                                    (auto, grabbed) = (true, true);
+                                    push = stuck.map(|s| i32::from(s.abs() >= STUCK) * s.signum());
+                                    // the push so far already counts
+                                    let far = stuck.iter().map(|s| s.abs()).max().unwrap_or(0);
+                                    (depth, extra) = (f64::from(far), 0.0);
+                                    fitting = false;
+                                }
+                                Err(e) => eprintln!("infinite-desktop: zoom: {e}"),
+                            }
+                            last = Instant::now(); // the capture is no step of the zoom
+                            Vec::new()
+                        }
+                        None => shift(c, None, Some(&w.id), dx, dy)?,
+                    }
                 }
                 _ => {
                     dragged = None; // focus moved: the next frame drags the new window
                     edge = logic::EdgeScroll::default();
+                    (stuck, lagged, was) = ([0; 2], [0; 2], None);
                     Vec::new()
                 }
             }
         };
-        (pan, raw, wheel) = ([0.0; 2], [0; 2], 0);
+        (pan, raw, wheel, deep) = ([0.0; 2], [0; 2], 0, 0);
         logged(c.send(&actions))?;
     }
     if let Some(mut ahead) = ahead {
@@ -347,6 +521,11 @@ struct Zoom {
     fit: f64,                // the scale that shows every window
     /// The one of `hidden` held by the mouse: the pan moves the others.
     held: Option<usize>,
+    /// The point the zoom goes around, for a window taken from a drag: it
+    /// stays where it shows. None: the middle of the screen.
+    anchor: Option<(f64, f64)>,
+    slid: (f64, f64),      // the whole canvas, by the zoom around `anchor`
+    glide: (f64, f64),     // the speed of `anchor` heading for the middle
     kept: Vec<(i32, i32)>, // per hidden window, how much less the pan moved it
     down: bool,            // the button, at the last frame
 }
@@ -449,8 +628,8 @@ impl Ahead {
         }
     }
 
-    /// The view once made, if the windows are still those captured, only
-    /// moved together by the pan meanwhile.
+    /// The view once made, if the windows are still those captured, maybe
+    /// moved meanwhile.
     fn ready(mut self, c: &mut dyn Compositor) -> io::Result<Option<Zoom>> {
         self.wait();
         let made = self.done.take().expect("set by wait");
@@ -463,20 +642,17 @@ impl Ahead {
                 return Ok(None);
             }
         };
-        let (first, now) = (self.windows.first(), windows.first());
-        let (dx, dy) = first
-            .zip(now)
-            .map_or((0, 0), |(a, b)| (b.x - a.x, b.y - a.y));
-        let same =
-            self.focused == focused
-                && self.windows.len() == windows.len()
-                && self.windows.iter().zip(&windows).all(|(a, b)| {
-                    (&a.id, a.w, a.h, a.x + dx, a.y + dy) == (&b.id, b.w, b.h, b.x, b.y)
-                });
+        // moved meanwhile, by the pan or the drag: each goes where it is now
+        let same = self.focused == focused
+            && self.windows.len() == windows.len()
+            && (self.windows.iter().zip(&windows))
+                .all(|(a, b)| (&a.id, a.w, a.h) == (&b.id, b.w, b.h));
         if !same {
             return Ok(None);
         }
-        overlay.shift(dx, dy);
+        for (i, (a, b)) in self.windows.iter().zip(&windows).enumerate() {
+            overlay.move_window(i, f64::from(b.x - a.x), f64::from(b.y - a.y));
+        }
         Ok(Some(Zoom {
             overlay,
             scale: 1.0,
@@ -487,6 +663,9 @@ impl Ahead {
             moved: (0, 0),
             focused,
             held: None,
+            anchor: None,
+            slid: (0.0, 0.0),
+            glide: (0.0, 0.0),
             down: true, // a button already down holds nothing
         }))
     }
@@ -535,9 +714,25 @@ impl Zoom {
         self.down = down;
     }
 
+    /// Holds window `id`, the button already down, the zoom going around it.
+    fn take(&mut self, id: &str) -> io::Result<()> {
+        let i = self.hidden.iter().position(|h| h == id);
+        let rect = i.and_then(|i| self.overlay.rect(i));
+        let (Some(i), Some([x, y, w, h])) = (i, rect) else {
+            return Err(io::Error::other("the dragged window is not in the view"));
+        };
+        self.held = Some(i);
+        self.overlay.hold(self.held);
+        self.focused = Some(id.to_string());
+        self.anchor = Some((x + w / 2.0, y + h / 2.0));
+        self.overlay.own_cursor()
+    }
+
     /// Brings the real windows back over the view, where the pan took it
     /// meanwhile, with the focus; the view goes right after.
     fn close(mut self, c: &mut dyn Compositor) -> io::Result<()> {
+        let slid = (self.slid.0.round() as i32, self.slid.1.round() as i32);
+        self.moved = (self.moved.0 + slid.0, self.moved.1 + slid.1);
         let hidden = std::mem::take(&mut self.hidden); // tried once
         let kept: Vec<_> = hidden
             .iter()
@@ -559,6 +754,35 @@ impl Drop for Zoom {
             }
         }
     }
+}
+
+/// Takes window `id`, dragged by the compositor, into the zoomed-out view: the
+/// real mouse grabbed, a click of our own ends the drag, else the compositor
+/// would put the window back under the pointer as soon as it is hidden.
+fn snatch(
+    c: &mut dyn Compositor,
+    mice: &Mice,
+    clicker: &mut input::Clicker,
+    id: &str,
+    ahead: Option<Ahead>,
+) -> io::Result<Zoom> {
+    grab(mice, true);
+    let opened = clicker.click().and_then(|()| {
+        // the compositor would fade the view in while the windows hide under it
+        c.animate(Animation::Layers, false)?;
+        let mut zoom = Zoom::open(c, ahead)?;
+        zoom.take(id)?;
+        // a pixel there and back: the compositor then says the pointer is
+        // on the view, which hides it; held still, it never would
+        clicker.nudge(REL_X, 1)?;
+        clicker.nudge(REL_X, -1)?;
+        Ok(zoom)
+    });
+    if opened.is_err() {
+        grab(mice, false);
+        let _ = c.animate(Animation::Layers, true);
+    }
+    opened
 }
 
 /// Brings back those of `hidden` still there and still away: one closed

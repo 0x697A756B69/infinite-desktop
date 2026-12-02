@@ -481,15 +481,22 @@ pub fn fit(windows: &[Window], screen: Screen) -> f64 {
         .clamp(zoom(1.0, -ZOOM_QUARTERS), zoom(1.0, -1))
 }
 
+/// A critical spring of rate w is halfway at w·t = HALFWAY, the root of
+/// (1 + u)·e^-u = 1/2.
+const HALFWAY: f64 = 1.678;
+
+/// The rate of the spring of `ease`: as late as a plain exponential of `ZOOM_EASE`.
+fn ease_rate() -> f64 {
+    HALFWAY / (ZOOM_EASE * std::f64::consts::LN_2)
+}
+
 /// One frame of `dt` seconds of the zoom heading from `from` to `to` at
 /// `speed`, in octaves of the scale per second: a critically damped spring,
 /// so it sets off and lands without a jolt, and a new target mid-way keeps
 /// the motion going. Returns the new scale and speed.
 pub fn ease(from: f64, to: f64, speed: f64, dt: f64) -> (f64, f64) {
     // in octaves, not differences: halving the scale always takes as long.
-    // A critical spring of rate w is halfway at w·t = 1.678, the root of
-    // (1 + u)·e^-u = 1/2: as late as a plain exponential of `ZOOM_EASE`
-    let w = 1.678 / (ZOOM_EASE * std::f64::consts::LN_2);
+    let w = ease_rate();
     let x = from.log2() - to.log2();
     let pull = (speed + w * x) * dt;
     let fade = (-w * dt).exp();
@@ -501,6 +508,41 @@ pub fn ease(from: f64, to: f64, speed: f64, dt: f64) -> (f64, f64) {
     } else {
         (scale, speed)
     }
+}
+
+/// The speed for `ease` to set off from `from` to `to` at once and slow down
+/// all the way, a plain exponential: from rest, a spring takes a while to start.
+pub fn launch(from: f64, to: f64) -> f64 {
+    -ease_rate() * (from.log2() - to.log2())
+}
+
+/// One frame of `dt` seconds of a critically damped spring pulling `x`, moving
+/// at `v`, towards `to`: it keeps the speed it had, sets off without a jolt and
+/// lands without overshooting, `half` seconds closing half the gap from rest.
+/// Exact whatever the frame rate. Returns the new place and speed.
+pub fn spring(x: f64, v: f64, to: f64, half: f64, dt: f64) -> (f64, f64) {
+    // the rate whose critical spring is halfway at `half`: see `ease`
+    let w = HALFWAY / half;
+    let gap = x - to;
+    let pull = v + w * gap;
+    let fade = (-w * dt).exp();
+    (to + (gap + pull * dt) * fade, (v - w * pull * dt) * fade)
+}
+
+/// How far, in octaves, pushing `depth` into the edge zooms out, up to `most`:
+/// easy at first, harder and harder near the end, never a wall.
+pub fn rubber(depth: f64, most: f64, give: f64) -> f64 {
+    most * (1.0 - (-depth / give).exp())
+}
+
+/// Where the held window at `at`, zoomed out, heads for, `mid` the middle of
+/// the screen: it goes with the mouse inside a free zone around the middle,
+/// `zone` of the half screen per axis, is held at its border outside, the
+/// canvas going by under it, and goes back to the middle once the mouse rests.
+pub fn follow(at: (f64, f64), mid: (f64, f64), zone: f64, resting: bool) -> (f64, f64) {
+    let zone = if resting { 0.0 } else { zone };
+    let axis = |at: f64, mid: f64| at.clamp(mid * (1.0 - zone), mid * (1.0 + zone));
+    (axis(at.0, mid.0), axis(at.1, mid.1))
 }
 
 /// The windows of `now` that just opened tiled on a canvas: a workspace that,
@@ -1397,6 +1439,47 @@ mod tests {
             "at least a notch"
         );
         assert_eq!(fit(&[at(90_000, 0)], screen), 1.0 / 16.0, "at most 1/16");
+    }
+
+    #[test]
+    fn spring_is_halfway_at_half_then_lands_without_overshoot() {
+        let step = |frames: usize, dt: f64| {
+            let (mut x, mut v) = (1.0, 0.0);
+            for _ in 0..frames {
+                (x, v) = spring(x, v, 0.0, 0.2, dt);
+                assert!(x >= 0.0, "overshot");
+            }
+            x
+        };
+        assert!((step(20, 0.01) - 0.5).abs() < 0.01);
+        assert!((step(5, 0.04) - step(20, 0.01)).abs() < 1e-9); // whatever the frame rate
+        assert!(step(300, 0.01) < 1e-6);
+        // a moving start keeps its speed: no jolt
+        let (x, _) = spring(0.0, 1.0, 0.0, 0.2, 0.001);
+        assert!((x - 0.001).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rubber_gives_less_and_less_but_never_stops() {
+        assert_eq!(rubber(0.0, 2.0, 300.0), 0.0);
+        let (a, b, c) = (
+            rubber(100.0, 2.0, 300.0),
+            rubber(200.0, 2.0, 300.0),
+            rubber(300.0, 2.0, 300.0),
+        );
+        assert!(a < b && b < c && c < 2.0);
+        assert!(b - a < a); // harder further in
+        assert!(rubber(5000.0, 2.0, 300.0) > 1.999);
+    }
+
+    #[test]
+    fn follow_keeps_the_window_in_its_zone() {
+        let mid = (500.0, 400.0);
+        // free inside, held at the border outside
+        assert_eq!(follow((600.0, 300.0), mid, 0.6, false), (600.0, 300.0));
+        assert_eq!(follow((900.0, 100.0), mid, 0.6, false), (800.0, 160.0));
+        // back to the middle at rest
+        assert_eq!(follow((600.0, 300.0), mid, 0.6, true), mid);
     }
 
     #[test]
