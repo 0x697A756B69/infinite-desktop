@@ -365,8 +365,13 @@ fn restore(animations: Value, own: Option<&Leaf>) -> io::Result<Option<String>> 
                 "leaf = \"{leaf}\", enabled = {}, speed = {}",
                 from.enabled, from.speed
             );
-            // a spring shows no bezier: it cannot be read back, Hyprland's default goes
-            for (key, value) in [("bezier", &from.bezier), ("style", &from.style)] {
+            // a spring shows as "spring:<name>", or no bezier at all on older
+            // Hyprlands: it cannot be read back then, Hyprland's default goes
+            let (curve, name) = match from.bezier.strip_prefix("spring:") {
+                Some(spring) => ("spring", spring),
+                None => ("bezier", from.bezier.as_str()),
+            };
+            for (key, value) in [(curve, name), ("style", from.style.as_str())] {
                 if !value.is_empty() {
                     fields += &format!(", {key} = \"{value}\"");
                 }
@@ -634,6 +639,14 @@ mod tests {
         assert_eq!(
             restore(animations, None).unwrap().unwrap(),
             r#"hl.animation({ leaf = "windowsMove", enabled = true, speed = 4.79, style = "popin 87%" })"#
+        );
+        // a newer Hyprland names it: it goes back as a spring, not a bezier
+        let animations = json!([[
+            {"name": "windows", "overridden": true, "bezier": "spring:easy", "enabled": true, "speed": 4.79, "style": ""}
+        ], []]);
+        assert_eq!(
+            restore(animations, None).unwrap().unwrap(),
+            r#"hl.animation({ leaf = "windowsMove", enabled = true, speed = 4.79, spring = "easy" })"#
         );
     }
 
