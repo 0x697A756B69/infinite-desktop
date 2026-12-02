@@ -21,12 +21,6 @@ const SETTLE: Duration = Duration::from_millis(200); // udev sets mode, group, A
 /// How far right the real windows wait while the zoomed-out view shows: off
 /// screen but on their workspace, which a bar would otherwise see empty.
 const HIDE: i32 = 100_000;
-/// A dragged window zooms the view out once the pointer is stuck at the edge
-/// of the screen for that much mouse motion: the window stops, the mouse goes on.
-const STUCK: i32 = 8;
-/// For at least that many frames of motion: the compositor may move the window
-/// a frame late.
-const LAG: u32 = 3;
 /// How far pushing on into the edge zooms out at most, in octaves, and how
 /// much mouse motion gets two thirds of it: an elastic band, never a wall. The
 /// wheel goes past it: all the windows would often be too far.
@@ -225,9 +219,8 @@ fn gesture(
     let mut deep = 0; // mouse motion that way since the last frame
                       // the window dropped: the real cursor walks, hidden, to the drawn one
     let mut walking = false;
-    let mut stuck = [0; 2]; // mouse motion the dragged window did not follow
-    let mut lagged = [0; 2]; // and for how many frames of motion: a lag is one
-    let mut was = None; // where the dragged window was at the last frame
+    // a dragged window zooms the view out once the pointer is stuck at the edge
+    let mut stick = logic::EdgeStick::default();
     let inverted = runtime_path(INVERT_FILE)
         .and_then(fs::read_to_string)
         .is_ok_and(|s| s.trim() == "inverse");
@@ -305,7 +298,7 @@ fn gesture(
         let actions = if mods.pan() || camera.moving() || zoom.is_some() {
             dragged = None;
             edge = logic::EdgeScroll::default();
-            (stuck, lagged, was) = ([0; 2], [0; 2], None);
+            stick = logic::EdgeStick::default();
             if auto && !mods.btn {
                 // the window dropped: the view goes back, at once
                 (auto, walking) = (false, true);
@@ -442,30 +435,7 @@ fn gesture(
                         ahead = logged(Ahead::start(c))?;
                         tried = true;
                     }
-                    // the pointer stopped at the edge of the screen: the
-                    // window no longer follows the mouse that way
-                    for i in 0..2 {
-                        let moved = was.is_some_and(|(x, y)| [w.x - x, w.y - y][i] != 0);
-                        // the window lagging a frame behind, at the start of
-                        // the drag, is no edge: the cursor on it, the window
-                        // reaches the edge the cursor is at
-                        let (start, size) = [(w.x, w.w), (w.y, w.h)][i];
-                        let (low, high) = [(screen.x, screen.w), (screen.y, screen.h)][i];
-                        let reaches =
-                            raw[i] < 0 && start <= low || raw[i] > 0 && start + size >= low + high;
-                        stuck[i] = if moved || raw[i] * stuck[i] < 0 || raw[i] != 0 && !reaches {
-                            0
-                        } else {
-                            stuck[i] + raw[i]
-                        };
-                        lagged[i] = match (stuck[i], raw[i]) {
-                            (0, _) => 0,
-                            (_, 0) => lagged[i],
-                            _ => lagged[i] + 1,
-                        };
-                    }
-                    was = Some((w.x, w.y));
-                    let at_edge = (0..2).any(|i| stuck[i].abs() >= STUCK && lagged[i] >= LAG);
+                    let at_edge = stick.step(&w, screen, raw);
                     let ready = clicker.as_mut().filter(|_| !auto_tried && w.floating);
                     match ready.filter(|_| at_edge) {
                         Some(clicker) => {
@@ -474,10 +444,9 @@ fn gesture(
                                 Ok(z) => {
                                     zoom = Some(z);
                                     (auto, grabbed) = (true, true);
-                                    push = stuck.map(|s| i32::from(s.abs() >= STUCK) * s.signum());
+                                    push = stick.edge();
                                     // the push so far already counts
-                                    let far = stuck.iter().map(|s| s.abs()).max().unwrap_or(0);
-                                    (depth, extra) = (f64::from(far), 0.0);
+                                    (depth, extra) = (f64::from(stick.depth()), 0.0);
                                     fitting = false;
                                 }
                                 Err(e) => eprintln!("infinite-desktop: zoom: {e}"),
@@ -491,7 +460,7 @@ fn gesture(
                 _ => {
                     dragged = None; // focus moved: the next frame drags the new window
                     edge = logic::EdgeScroll::default();
-                    (stuck, lagged, was) = ([0; 2], [0; 2], None);
+                    stick = logic::EdgeStick::default();
                     Vec::new()
                 }
             }

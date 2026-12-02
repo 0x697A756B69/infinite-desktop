@@ -747,6 +747,60 @@ impl EdgeScroll {
     }
 }
 
+/// A dragged window stuck at the edge of the screen for that much mouse
+/// motion: the window stops, the mouse goes on.
+pub const STUCK: i32 = 8;
+/// For at least that many frames of motion: the compositor may move the window
+/// a frame late.
+pub const LAG: u32 = 3;
+
+/// Tells when the pointer dragging a window has stopped at the edge of the
+/// screen: the window, at that edge, no longer follows the mouse that way.
+#[derive(Default)]
+pub struct EdgeStick {
+    stuck: [i32; 2],         // mouse motion the window did not follow
+    lagged: [u32; 2],        // and for how many frames of motion: a lag is one
+    was: Option<(i32, i32)>, // where the window was at the last frame
+}
+
+impl EdgeStick {
+    /// One frame: the window `w` now, the mouse moved by `raw`. Whether the
+    /// pointer is stuck.
+    pub fn step(&mut self, w: &Window, screen: Screen, raw: [i32; 2]) -> bool {
+        for i in 0..2 {
+            let moved = self.was.is_some_and(|(x, y)| [w.x - x, w.y - y][i] != 0);
+            // the window lagging a frame behind, at the start of the drag, is
+            // no edge: the cursor on it, the window reaches the edge the cursor is at
+            let (start, size) = [(w.x, w.w), (w.y, w.h)][i];
+            let (low, high) = [(screen.x, screen.w), (screen.y, screen.h)][i];
+            let reaches = raw[i] < 0 && start <= low || raw[i] > 0 && start + size >= low + high;
+            let stuck = &mut self.stuck[i];
+            *stuck = if moved || raw[i] * *stuck < 0 || raw[i] != 0 && !reaches {
+                0
+            } else {
+                *stuck + raw[i]
+            };
+            self.lagged[i] = match (*stuck, raw[i]) {
+                (0, _) => 0,
+                (_, 0) => self.lagged[i],
+                _ => self.lagged[i] + 1,
+            };
+        }
+        self.was = Some((w.x, w.y));
+        (0..2).any(|i| self.stuck[i].abs() >= STUCK && self.lagged[i] >= LAG)
+    }
+
+    /// The edge the pointer is stuck at, per axis: -1, 0 or 1.
+    pub fn edge(&self) -> [i32; 2] {
+        self.stuck.map(|s| i32::from(s.abs() >= STUCK) * s.signum())
+    }
+
+    /// How far the mouse went on past the edge, on the axis it went furthest.
+    pub fn depth(&self) -> i32 {
+        self.stuck[0].abs().max(self.stuck[1].abs())
+    }
+}
+
 /// Pans like the Python original: the canvas moves with the mouse, pixel for
 /// pixel, and stops when it stops.
 #[derive(Default)]
@@ -1042,6 +1096,40 @@ mod tests {
             let got = edge_push(&c.window, c.screen, c.mouse.0, c.mouse.1);
             assert_eq!(got, c.expected, "{}", c.name);
         }
+    }
+
+    #[test]
+    fn edge_stick_waits_for_the_window_to_stop_at_the_edge() {
+        let screen = Screen {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        };
+        let at = |x| Window {
+            x,
+            y: 300,
+            w: 800,
+            h: 600,
+            ..Window::default()
+        };
+        let mut stick = EdgeStick::default();
+        // the window a frame late, away from the edge: no edge
+        for _ in 0..5 {
+            assert!(!stick.step(&at(1000), screen, [5, 0]));
+        }
+        // following the mouse up to the edge
+        assert!(!stick.step(&at(1500), screen, [5, 0]));
+        assert!(!stick.step(&at(1760), screen, [5, 0]));
+        // stuck there: enough motion, but not yet enough frames
+        assert!(!stick.step(&at(1760), screen, [9, 0]));
+        assert!(!stick.step(&at(1760), screen, [5, 0]));
+        assert!(stick.step(&at(1760), screen, [5, 0]));
+        assert_eq!(stick.edge(), [1, 0]);
+        assert_eq!(stick.depth(), 19);
+        // pulled back: free again
+        assert!(!stick.step(&at(1760), screen, [-2, 0]));
+        assert_eq!(stick.edge(), [0, 0]);
     }
 
     #[test]
