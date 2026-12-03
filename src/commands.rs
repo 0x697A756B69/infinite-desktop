@@ -135,9 +135,11 @@ fn to_canvas(
         .partition(|a| matches!(a, Action::MoveTo { .. }));
     floats.extend(new.iter().map(|w| logic::toggle_floating(w)));
     conn.send(&floats)?;
+    // the new ones keep their tiled size
     let sizes: Vec<(String, i32, i32)> = kept
         .iter()
         .map(|w| (w.id.clone(), positions[&w.id].w, positions[&w.id].h))
+        .chain(new.iter().map(|w| (w.id.clone(), w.w, w.h)))
         .collect();
     conn.restore_sizes(&sizes)?;
     conn.send(&moves)?;

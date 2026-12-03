@@ -146,6 +146,27 @@ impl Compositor for Conn {
         false
     }
 
+    /// Hyprland floats a window at a size of its own, the same for each
+    /// kitty, and not where it was tiled.
+    fn centres_floats(&self) -> bool {
+        true
+    }
+
+    fn restore_sizes(&mut self, sizes: &[(String, i32, i32)]) -> io::Result<()> {
+        if sizes.is_empty() {
+            return Ok(());
+        }
+        let code: Vec<String> = sizes
+            .iter()
+            .map(|(id, w, h)| {
+                format!(
+                    r#"hl.dispatch(hl.dsp.window.resize({{ window = "stableid:{id}", x = {w}, y = {h}, relative = false }}))"#
+                )
+            })
+            .collect();
+        self.eval(&code.join("\n"))
+    }
+
     fn decoration(&mut self) -> io::Result<Decoration> {
         let option = |name: &str| self.json(&format!("getoption {name}"));
         Ok(Decoration {

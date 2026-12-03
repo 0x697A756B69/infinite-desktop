@@ -392,7 +392,16 @@ fn gesture(
                         // the cursor drawn in its middle, the real one hidden
                         z.overlay.cursor_to(*anchor);
                         // dropped, the real one walks there, to show up in its place
-                        let p = z.overlay.pointer().filter(|_| walking);
+                        let ptr = z.overlay.pointer();
+                        let p = ptr.filter(|_| walking);
+                        // the pixel there and back again, until the compositor
+                        // says the pointer is on the view: Hyprland misses the
+                        // first, sent before the view shows, and leaves the real
+                        // cursor next to the drawn one
+                        if let (None, Some(clicker)) = (ptr, clicker.as_mut()) {
+                            logged(clicker.nudge(REL_X, 1))?;
+                            logged(clicker.nudge(REL_X, -1))?;
+                        }
                         if let (Some(p), Some(clicker)) = (p, clicker.as_mut()) {
                             for (axis, gap) in [(REL_X, anchor.0 - p.0), (REL_Y, anchor.1 - p.1)] {
                                 let step = (gap * WALK).round() as i32;

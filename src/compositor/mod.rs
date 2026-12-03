@@ -34,8 +34,9 @@ pub trait Compositor {
     fn restore_sizes(&mut self, _sizes: &[(String, i32, i32)]) -> io::Result<()> {
         Ok(())
     }
-    /// Whether a window that floats again lands where the compositor puts
-    /// it (mango centres them all) rather than where it was tiled.
+    /// Whether a window that floats again lands where and as the compositor
+    /// puts it (mango centres them all, Hyprland gives them its own size)
+    /// rather than where it was tiled.
     fn centres_floats(&self) -> bool {
         false
     }
