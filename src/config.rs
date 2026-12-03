@@ -57,8 +57,8 @@ fn parse(text: &str) -> io::Result<Config> {
     if !(config.speed > 0.0 && config.speed.is_finite()) {
         return Err(io::Error::other("speed must be positive"));
     }
-    // Super alone is Super+click, the drag
-    if config.pan.iter().all(|&m| m == Modifier::Super) {
+    // Super alone is Super+click, the drag; no key at all turns the pan off
+    if !config.pan.is_empty() && config.pan.iter().all(|&m| m == Modifier::Super) {
         return Err(io::Error::other("pan needs a key besides super"));
     }
     Ok(config)
@@ -97,7 +97,7 @@ mod tests {
         let c = parse(r#"{"pan": ["super", "shift"]}"#).unwrap();
         assert_eq!(c.pan, [Modifier::Super, Modifier::Shift]);
         assert!(parse(r#"{"pan": ["hyper"]}"#).is_err());
-        assert!(parse(r#"{"pan": []}"#).is_err());
+        assert!(parse(r#"{"pan": []}"#).unwrap().pan.is_empty(), "pan off");
         assert!(
             parse(r#"{"pan": ["super"]}"#).is_err(),
             "super alone is the drag"

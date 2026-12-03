@@ -48,6 +48,10 @@ On mango: mango puts back on the edge of the screens a floating window that leav
 
 On labwc: labwc has no way to be driven from outside, so this flake provides it with a patch as `packages.labwc`: a control socket whose path is in `$LABWC_SOCK` (one request per line, a JSON line back: `windows`, `state`, `run <id> <Action> [key=value ...]` with any labwc action and its rc.xml arguments, `watch`). On NixOS: `programs.labwc.package = infinite-desktop.packages.${system}.labwc;`. labwc stacks windows and tiles them only by snapping them to the edges of a screen, so `toggle` snaps the canvas's windows to the focused screen from left to right: one alone in the middle, otherwise the left ones in the left half and the others in the right one, two or more in a half sharing it from top to bottom in its upper and lower quarters (more than four windows stack in the quarters); going back, labwc gives each window the place and size it had. `move-tiled` swaps two snapped windows, or snaps the window to that edge when no window is there. The zoomed-out view minimizes the floating windows and brings them back after, or when the daemon starts again if it died meanwhile. labwc does not animate.
 
+## Setup on other distributions
+
+Run `infinite-desktop setup` from your session. It finds the compositor (Hyprland, niri, mango or Umbriel; `--compositor <name>` forces one), then asks for each function's keys, typed as `Super+Shift` or `Super+D`; Enter leaves a function off. When your config already binds a key, it says what the compositor does with the two and lets you pick another key, keep it anyway or leave the function off. It writes the daemon's startup line and the keys to a file of its own (`~/.config/hypr/infinite-desktop.lua`, `niri/infinite-desktop.kdl`, `mango/infinite-desktop.conf` or `umbriel/infinite-desktop.toml`) and the pan keys to `config.json`, then adds one include line, marked by a comment, to your config. Your config is not otherwise touched. Run it again to change the keys (Enter keeps the one shown, `-` turns it off); `infinite-desktop setup --remove` deletes the file and the include line. On Umbriel, an `autostart` list in your `config.toml` replaces the one in the included file: setup tells you to add the daemon to it. On NixOS, setup stops: use the Home Manager module below.
+
 ## Setup with Home Manager
 
 The flake has a Home Manager module. With Umbriel, import it next to Umbriel's own module:
@@ -140,7 +144,7 @@ Everything is optional. `~/.config/infinite-desktop/config.json` (or under `$XDG
 - `speed`: pan speed, used when the daemon gets no argument. Default `1.0`.
 - `step`: pixels per `move` or `resize`. Default `90`.
 - `gap`: smallest space between windows laid out by `spread`, `toggle` and new windows on a canvas, from 0 to 1000; each window gets up to twice that. Default `30`.
-- `pan`: keys held together to pan, among `super`, `alt`, `ctrl` and `shift`. It needs at least one key besides `super`, since Super alone is the drag. Default `["super", "alt"]`.
+- `pan`: keys held together to pan, among `super`, `alt`, `ctrl` and `shift`. It needs at least one key besides `super`, since Super alone is the drag; `[]` turns the pan off. Default `["super", "alt"]`.
 
 An unknown key or a bad value is reported with the file name, and the command stops.
 

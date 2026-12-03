@@ -1,0 +1,678 @@
+//! `infinite-desktop setup`: asks for each key, writes a file of ours that the
+//! compositor's config includes, and adds the include line if it is missing.
+//! The user's own config gets that one line and nothing else.
+
+mod hyprland;
+mod keys;
+mod mango;
+mod niri;
+mod umbriel;
+
+use crate::config;
+use keys::{Combo, ARROWS, SUPER};
+use serde_json::{json, Map, Value};
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+/// Given the user's config and our marker, the config with the include, why it
+/// cannot be added, or None to add it at the top or the end.
+type Insert = fn(&str, &str) -> Option<Result<String, String>>;
+
+/// What `setup` needs to know about one compositor.
+pub struct Target {
+    pub name: &'static str,
+    /// The user's config and our file, under `$XDG_CONFIG_HOME`.
+    pub main: &'static str,
+    pub ours: &'static str,
+    pub comment: &'static str,
+    /// The lines that include our file, after our marker line.
+    pub include: &'static str,
+    /// Include at the top of the user's config rather than at the end.
+    pub at_top: bool,
+    /// Our file's text after the header: the daemon at startup, then the keys.
+    pub render: fn(exe: &str, binds: &[(Combo, String)]) -> String,
+    /// The keys the user's config already binds, ours aside; None when
+    /// they cannot be read.
+    pub bound: fn(main: &Path) -> Option<Vec<Combo>>,
+    /// What the compositor does when the user's config binds the same key.
+    pub duplicate: &'static str,
+    /// Places the include itself.
+    pub insert: Option<Insert>,
+    /// A warning about the user's config once ours is in place.
+    pub warn: Option<fn(main: &str, exe: &str) -> Option<String>>,
+    pub reload: &'static str,
+}
+
+const TARGETS: [&Target; 4] = [
+    &hyprland::TARGET,
+    &niri::TARGET,
+    &mango::TARGET,
+    &umbriel::TARGET,
+];
+
+/// Name, what it does, whether the arrows complete it, an example.
+const FUNCTIONS: [(&str, &str, bool, &str); 6] = [
+    ("navigate", "focus the nearest window", true, "Super"),
+    ("move", "move the focused window", true, "Super+Shift"),
+    ("resize", "resize the focused window", true, "Super+Ctrl"),
+    (
+        "move-tiled",
+        "move the focused window among the tiles",
+        true,
+        "Super+Alt",
+    ),
+    (
+        "toggle",
+        "switch between canvas and tiling",
+        false,
+        "Super+D",
+    ),
+    ("spread", "spread the windows apart", false, "Super+G"),
+];
+
+const MARKER: &str =
+    "infinite-desktop: added by `infinite-desktop setup`, removed by `setup --remove`";
+/// Ends a marker whose line had no newline before it in the user's config:
+/// `remove_include` takes that newline away again.
+pub const GLUED: &str = " (joined to the line above)";
+const HELP: &str =
+    "usage: infinite-desktop setup [--compositor hyprland|niri|mango|umbriel] [--remove] [--force]";
+
+pub fn run(args: &[&str]) -> io::Result<()> {
+    let (mut forced, mut remove, mut force) = (None, false, false);
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        match arg {
+            "--remove" => remove = true,
+            "--force" => force = true,
+            "--compositor" => forced = Some(*args.next().ok_or_else(|| io::Error::other(HELP))?),
+            _ => return Err(io::Error::other(HELP)),
+        }
+    }
+    if Path::new("/etc/NIXOS").exists() && !force {
+        return Err(io::Error::other(
+            "on NixOS, set the keys with the Home Manager module's \
+             programs.infinite-desktop.keybinds options (--force runs setup anyway)",
+        ));
+    }
+    let target = match forced {
+        Some(name) => TARGETS.iter().find(|t| t.name == name).ok_or_else(|| {
+            io::Error::other(format!("unknown compositor {name}; {}", supported()))
+        })?,
+        None => detect().ok_or_else(|| {
+            io::Error::other(format!(
+                "no compositor found; {}, or pass --compositor",
+                supported()
+            ))
+        })?,
+    };
+    let exe = env::current_exe()?.display().to_string();
+    if remove {
+        uninstall(target, &config::dir())
+    } else {
+        install(target, &config::dir(), &exe, &mut io::stdin().lock())
+    }
+}
+
+fn supported() -> String {
+    let names: Vec<&str> = TARGETS.iter().map(|t| t.name).collect();
+    format!("setup knows {}", names.join(", "))
+}
+
+fn detect() -> Option<&'static Target> {
+    let set = |var| env::var_os(var).is_some_and(|v| !v.is_empty());
+    let desktop = env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_lowercase();
+    let name = if set("HYPRLAND_INSTANCE_SIGNATURE") {
+        "hyprland"
+    } else if set("NIRI_SOCKET") {
+        "niri"
+    } else if set("MANGO_INSTANCE_SIGNATURE") || desktop.contains("mango") {
+        "mango"
+    } else if desktop.contains("umbriel") {
+        "umbriel"
+    } else {
+        return None;
+    };
+    TARGETS.into_iter().find(|t| t.name == name)
+}
+
+/// Asks for the keys, then writes our file, the pan and the include, all
+/// under `dir` (`$XDG_CONFIG_HOME`).
+fn install(target: &Target, dir: &Path, exe: &str, input: &mut impl BufRead) -> io::Result<()> {
+    let (main, ours, json) = paths(target, dir);
+    let text = fs::read_to_string(&main).map_err(|e| {
+        io::Error::other(format!(
+            "{}: {e}; setup includes its keys from this file, so it must exist",
+            main.display()
+        ))
+    })?;
+    let previous = fs::read_to_string(&ours).ok();
+    let comment = target.comment;
+    let kept = |name: &str| previous.as_deref().and_then(|t| saved(t, comment, name));
+    println!("Setting up infinite-desktop for {}.", target.name);
+    if previous.is_some() {
+        println!("Enter keeps the key shown, - turns the function off.");
+    } else {
+        println!("Enter leaves a function off; the keys in brackets are only examples.");
+    }
+    let mut bound = (target.bound)(&main).unwrap_or_else(|| {
+        println!(
+            "Could not read the keys {} binds: conflicts are not checked.",
+            target.name
+        );
+        Vec::new()
+    });
+    let (mut binds, mut answers) = (Vec::new(), Vec::new());
+    for (name, what, arrows, example) in FUNCTIONS {
+        let before = kept(name).and_then(|c| Combo::parse(&c, !arrows).ok());
+        let question = if arrows {
+            format!("{name} ({what}), modifiers + arrows")
+        } else {
+            format!("{name} ({what})")
+        };
+        let Some(combo) = ask_bind(target, &question, before, example, arrows, &bound, input)?
+        else {
+            continue;
+        };
+        let commands: Vec<(Combo, String)> = if arrows {
+            ARROWS
+                .iter()
+                .map(|a| (combo.with(a), format!("{name} {}", a.to_lowercase())))
+                .collect()
+        } else {
+            vec![(combo.clone(), name.to_string())]
+        };
+        bound.extend(commands.iter().map(|(c, _)| c.clone()));
+        binds.extend(commands);
+        answers.push(format!("{name}={combo}"));
+    }
+    let mut settings = read_settings(&json)?;
+    // the pan as it was before the first run, for --remove
+    let pan_before = kept("pan-before").unwrap_or_else(|| pan_text(settings.get("pan")));
+    let pan = ask_pan(pan_combo(settings.get("pan")), input)?;
+    let names: Vec<String> = pan.map_or(vec![], |c| c.mod_names().map(str::to_lowercase).collect());
+    settings.insert("pan".into(), json!(names));
+    answers.push(format!("pan-before={pan_before}"));
+
+    let body = format!(
+        "{comment} {MARKER}\n{comment} keys: {}\n{}",
+        answers.join(" "),
+        (target.render)(exe, &binds)
+    );
+    if let Some(parent) = ours.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write(&ours, &body)?;
+    write_settings(&json, &settings)?;
+    println!(
+        "\nWrote {} and the pan to {}.",
+        ours.display(),
+        json.display()
+    );
+    let included = if has_include(target, &text) {
+        println!("{} already includes it.", main.display());
+        true
+    } else {
+        match add_include(target, &text) {
+            Ok(new) => {
+                write(&main, &new)?;
+                println!("Added the include to {}.", main.display());
+                true
+            }
+            Err(why) => {
+                println!("Could not include it: {why}.");
+                false
+            }
+        }
+    };
+    if let Some(warning) = target.warn.and_then(|warn| warn(&text, exe)) {
+        println!("Warning: {warning}.");
+    }
+    if included {
+        println!(
+            "{}\nThe daemon starts with your next session; to start it now: {exe} daemon &",
+            target.reload
+        );
+    }
+    Ok(())
+}
+
+/// The user's config, our file and the daemon's config.json.
+fn paths(target: &Target, dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    (
+        dir.join(target.main),
+        dir.join(target.ours),
+        dir.join("infinite-desktop/config.json"),
+    )
+}
+
+fn write(path: &Path, text: &str) -> io::Result<()> {
+    fs::write(path, text).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
+}
+
+/// `word` as one shell word: as is when it needs no quotes.
+pub fn sh(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%,=".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// Asks until the answer is a valid key that is free or kept anyway.
+fn ask_bind(
+    target: &Target,
+    question: &str,
+    before: Option<Combo>,
+    example: &str,
+    arrows: bool,
+    bound: &[Combo],
+    input: &mut impl BufRead,
+) -> io::Result<Option<Combo>> {
+    let shown = before
+        .as_ref()
+        .map_or(format!("[e.g. {example}]"), |c| format!("[{c}]"));
+    loop {
+        let combo = match ask(&format!("{question} {shown}: "), input)?.as_str() {
+            "" => return Ok(before),
+            "-" => return Ok(None),
+            text => match Combo::parse(text, !arrows) {
+                Ok(combo) => combo,
+                Err(e) => {
+                    println!("  {e}");
+                    continue;
+                }
+            },
+        };
+        let keys: Vec<Combo> = if arrows {
+            ARROWS.iter().map(|a| combo.with(a)).collect()
+        } else {
+            vec![combo.clone()]
+        };
+        let taken: Vec<String> = keys
+            .iter()
+            .filter(|k| bound.contains(k))
+            .map(Combo::to_string)
+            .collect();
+        if taken.is_empty() {
+            return Ok(Some(combo));
+        }
+        println!(
+            "  {} already bound ({}).",
+            taken.join(", "),
+            target.duplicate
+        );
+        match ask(
+            "  (a) another key  (b) keep anyway  (c) turn it off [a]: ",
+            input,
+        )?
+        .as_str()
+        {
+            "b" => return Ok(Some(combo)),
+            "c" => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
+/// The pan modifiers, None when the pan is off; `before` is config.json's.
+fn ask_pan(before: Option<Combo>, input: &mut impl BufRead) -> io::Result<Option<Combo>> {
+    let shown = before
+        .as_ref()
+        .map_or("[e.g. Super+Alt]".to_string(), |c| format!("[{c}]"));
+    loop {
+        let answer = ask(
+            &format!("pan (held while moving the mouse), modifiers {shown}: "),
+            input,
+        )?;
+        let combo = match answer.as_str() {
+            "" => return Ok(before),
+            "-" => return Ok(None),
+            text => Combo::parse(text, false),
+        };
+        match combo {
+            Ok(c) if c.mods == SUPER => println!("  Super alone is the drag; add another modifier"),
+            Ok(c) => return Ok(Some(c)),
+            Err(e) => println!("  {e}"),
+        }
+    }
+}
+
+fn ask(question: &str, input: &mut impl BufRead) -> io::Result<String> {
+    print!("{question}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        return Err(io::Error::other("setup cancelled, nothing written"));
+    }
+    Ok(line.trim().to_string())
+}
+
+/// The value saved for `name` in our file's `keys:` line.
+fn saved(text: &str, comment: &str, name: &str) -> Option<String> {
+    let prefix = format!("{comment} keys:");
+    let line = text.lines().find_map(|l| l.strip_prefix(&prefix))?;
+    line.split_whitespace()
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        .map(String::from)
+}
+
+/// config.json's settings; none when it does not exist.
+fn read_settings(path: &Path) -> io::Result<Map<String, Value>> {
+    let error = |e: String| io::Error::other(format!("{}: {e}", path.display()));
+    match fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str(&text).map_err(|e| error(e.to_string()))? {
+            Value::Object(settings) => Ok(settings),
+            _ => Err(error("not a JSON object".into())),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(error(e.to_string())),
+    }
+}
+
+/// Writes config.json, or deletes it when nothing is left in it.
+fn write_settings(path: &Path, settings: &Map<String, Value>) -> io::Result<()> {
+    if settings.is_empty() {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    write(path, &(serde_json::to_string_pretty(settings)? + "\n"))
+}
+
+/// config.json's pan as modifiers; None when it is off or not set.
+fn pan_combo(pan: Option<&Value>) -> Option<Combo> {
+    let names = pan?.as_array()?.iter().filter_map(Value::as_str);
+    let mods = names.fold(0, |bits, name| bits | keys::modifier(name).unwrap_or(0));
+    (mods != 0).then_some(Combo { mods, key: None })
+}
+
+/// config.json's pan in our `keys:` line: `unset`, `off` or the modifiers.
+fn pan_text(pan: Option<&Value>) -> String {
+    match (pan, pan_combo(pan)) {
+        (None, _) => "unset".into(),
+        (_, None) => "off".into(),
+        (_, Some(combo)) => combo.to_string(),
+    }
+}
+
+fn marker(target: &Target) -> String {
+    format!("{} {MARKER}", target.comment)
+}
+
+/// Whether the config includes our file: our lines, or the user's own include.
+fn has_include(target: &Target, text: &str) -> bool {
+    let line = target.include.lines().last().unwrap_or_default();
+    text.lines()
+        .any(|l| l.trim().starts_with(&marker(target)) || l.trim() == line)
+}
+
+fn add_include(target: &Target, text: &str) -> Result<String, String> {
+    let marker = marker(target);
+    if let Some(placed) = target.insert.and_then(|insert| insert(text, &marker)) {
+        return placed;
+    }
+    Ok(if target.at_top {
+        format!("{marker}\n{}\n{text}", target.include)
+    } else if text.is_empty() || text.ends_with('\n') {
+        format!("{text}{marker}\n{}\n", target.include)
+    } else {
+        format!("{text}\n{marker}{GLUED}\n{}\n", target.include)
+    })
+}
+
+/// The config without our marker and the lines we put after it: the include
+/// lines, or our file's name alone in a list.
+fn remove_include(target: &Target, text: &str) -> String {
+    let marker = marker(target);
+    let file = Path::new(target.ours).file_name().unwrap_or_default();
+    let entry = format!("{:?},", file.to_string_lossy());
+    let ours =
+        |line: &str| line.trim() == entry || target.include.lines().any(|l| l == line.trim());
+    let mut out = String::new();
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        if !line.trim_end().starts_with(&marker) {
+            out.push_str(line);
+            continue;
+        }
+        for _ in target.include.lines() {
+            if lines.next_if(|l| ours(l)).is_none() {
+                break;
+            }
+        }
+        if line.trim_end().ends_with(GLUED) && out.ends_with('\n') {
+            out.pop();
+        }
+    }
+    out
+}
+
+/// Deletes our file and the include, and puts config.json's pan back as it
+/// was before the first run.
+fn uninstall(target: &Target, dir: &Path) -> io::Result<()> {
+    let (main, ours, json) = paths(target, dir);
+    let previous = fs::read_to_string(&ours).ok();
+    match fs::remove_file(&ours) {
+        Ok(()) => println!("Removed {}.", ours.display()),
+        Err(e) if e.kind() == ErrorKind::NotFound => println!("{} was not there.", ours.display()),
+        Err(e) => return Err(io::Error::other(format!("{}: {e}", ours.display()))),
+    }
+    if let Some(pan) = previous.and_then(|t| saved(&t, target.comment, "pan-before")) {
+        let mut settings = read_settings(&json)?;
+        match pan.as_str() {
+            "unset" => settings.remove("pan"),
+            "off" => settings.insert("pan".into(), json!([])),
+            mods => {
+                let combo = Combo::parse(mods, false).map_err(io::Error::other)?;
+                let names: Vec<String> = combo.mod_names().map(str::to_lowercase).collect();
+                settings.insert("pan".into(), json!(names))
+            }
+        };
+        write_settings(&json, &settings)?;
+        println!("Put the pan back as it was in {}.", json.display());
+    }
+    let text = fs::read_to_string(&main).unwrap_or_default();
+    let without = remove_include(target, &text);
+    if without != text {
+        write(&main, &without)?;
+        println!("Removed the include from {}.", main.display());
+    } else if has_include(target, &text) {
+        println!(
+            "{} includes it with a line of yours: remove it yourself.",
+            main.display()
+        );
+    }
+    println!("{}", target.reload);
+    Ok(())
+}
+
+/// Lines from `main` and from the files it includes, read by `include`
+/// (which gives the included paths of a line), ours left out.
+fn with_includes(main: &Path, include: fn(&str) -> Vec<String>) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut todo = vec![main.to_path_buf()];
+    let mut lines = Vec::new();
+    while let Some(path) = todo.pop() {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if seen.contains(&path) || name.starts_with("infinite-desktop") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        for line in text.lines() {
+            todo.extend(include(line).iter().map(|p| dir.join(expand(p))));
+        }
+        lines.extend(text.lines().map(String::from));
+        seen.push(path);
+    }
+    lines
+}
+
+fn expand(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(env::var("HOME").unwrap_or_default()).join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_gives_back_the_config_exactly() {
+        for target in TARGETS {
+            for text in ["", "a\nb\n", "a\nb"] {
+                let added = add_include(target, text).unwrap();
+                assert!(has_include(target, &added));
+                assert_eq!(remove_include(target, &added), text, "{}", target.name);
+            }
+        }
+    }
+
+    #[test]
+    fn remove_keeps_what_follows_an_edited_include() {
+        let text = format!(
+            "{}\ninclude \"other.kdl\"\nbinds {{}}\n",
+            marker(&niri::TARGET)
+        );
+        assert_eq!(
+            remove_include(&niri::TARGET, &text),
+            "include \"other.kdl\"\nbinds {}\n"
+        );
+    }
+
+    #[test]
+    fn a_users_own_include_counts() {
+        let text = "x\ninclude optional=true \"infinite-desktop.kdl\"\n";
+        assert!(has_include(&niri::TARGET, text));
+        assert_eq!(
+            remove_include(&niri::TARGET, text),
+            text,
+            "not ours to remove"
+        );
+    }
+
+    #[test]
+    fn reads_back_the_answers() {
+        let text = "-- marker\n-- keys: navigate=Super toggle=Super+D pan-before=off\n";
+        assert_eq!(saved(text, "--", "toggle").as_deref(), Some("Super+D"));
+        assert_eq!(saved(text, "--", "pan-before").as_deref(), Some("off"));
+        assert_eq!(saved(text, "--", "pan"), None);
+        assert_eq!(saved(text, "--", "move"), None);
+    }
+
+    #[test]
+    fn quotes_only_the_words_that_need_it() {
+        assert_eq!(sh("/usr/bin/infinite-desktop"), "/usr/bin/infinite-desktop");
+        assert_eq!(sh("/home/a b/it's"), r"'/home/a b/it'\''s'");
+    }
+
+    #[test]
+    fn a_taken_key_asks_what_to_do() {
+        let ask = |answers: &str, arrows, bound: &[Combo]| {
+            ask_bind(
+                &niri::TARGET,
+                "q",
+                None,
+                "",
+                arrows,
+                bound,
+                &mut answers.as_bytes(),
+            )
+            .unwrap()
+        };
+        let d = Combo::parse("Super+D", true).unwrap();
+        let bound = [d.clone()];
+        assert_eq!(ask("Super+D\nb\n", false, &bound), Some(d));
+        assert_eq!(
+            ask("Super+D\na\nsuper+x\n", false, &bound),
+            Some(Combo::parse("Super+X", true).unwrap())
+        );
+        assert_eq!(ask("Super+D\nc\n", false, &bound), None);
+        let left = [keys::bound(SUPER, "Left")];
+        assert_eq!(
+            ask("bad\nSuper\nb\n", true, &left),
+            Some(Combo::parse("Super", false).unwrap())
+        );
+    }
+
+    #[test]
+    fn enter_keeps_and_dash_turns_off() {
+        let before = Combo::parse("Super", false).unwrap();
+        let ask = |answers: &str, before: Option<Combo>| {
+            ask_bind(
+                &niri::TARGET,
+                "q",
+                before,
+                "",
+                true,
+                &[],
+                &mut answers.as_bytes(),
+            )
+        };
+        assert_eq!(
+            ask("\n", Some(before.clone())).unwrap(),
+            Some(before.clone())
+        );
+        assert_eq!(ask("-\n", Some(before)).unwrap(), None);
+        assert!(ask("", None).is_err());
+    }
+
+    #[test]
+    fn install_run_again_and_remove() {
+        let dir = env::temp_dir().join(format!("infinite-desktop-setup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("niri")).unwrap();
+        fs::create_dir_all(dir.join("infinite-desktop")).unwrap();
+        let config = "binds {\n    Mod+D { spawn \"fuzzel\"; }\n}";
+        let settings = "{\n  \"step\": 50,\n  \"pan\": [\"super\", \"shift\"],\n  \"gap\": 10\n}\n";
+        let (main, ours, json) = paths(&niri::TARGET, &dir);
+        fs::write(&main, config).unwrap();
+        fs::write(&json, settings).unwrap();
+
+        // toggle on Super+D, taken: another key; Enter keeps config.json's pan
+        let answers = "Super\n\n\n\nSuper+D\na\nSuper+T\n\n\n";
+        install(&niri::TARGET, &dir, "/bin/i", &mut answers.as_bytes()).unwrap();
+        let written = fs::read_to_string(&ours).unwrap();
+        assert!(written.contains("Super+Left { spawn \"/bin/i\" \"navigate\" \"left\"; }"));
+        assert!(written.contains("Super+T { spawn \"/bin/i\" \"toggle\"; }"));
+        assert!(written.contains("pan-before=Super+Shift"));
+        assert!(fs::read_to_string(&main).unwrap().starts_with(config));
+
+        // again: Enter keeps everything but the pan, turned off
+        install(
+            &niri::TARGET,
+            &dir,
+            "/bin/i",
+            &mut "\n\n\n\n\n\n-\n".as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&ours).unwrap().lines().nth(1),
+            written.lines().nth(1)
+        );
+        let off = fs::read_to_string(&json).unwrap();
+        assert!(
+            off.contains("\"pan\": []") && off.find("step") < off.find("gap"),
+            "{off}"
+        );
+
+        uninstall(&niri::TARGET, &dir).unwrap();
+        assert!(!ours.exists());
+        assert_eq!(fs::read_to_string(&main).unwrap(), config);
+        let back: Value = serde_json::from_str(&fs::read_to_string(&json).unwrap()).unwrap();
+        assert_eq!(back, serde_json::from_str::<Value>(settings).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

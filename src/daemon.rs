@@ -97,7 +97,7 @@ impl Mods {
     }
 
     fn pan(&self) -> bool {
-        self.held & self.pan == self.pan
+        self.pan != 0 && self.held & self.pan == self.pan
     }
 
     fn active(&self) -> bool {
@@ -1017,5 +1017,9 @@ mod tests {
         assert!(!mods.pan(), "super+alt no longer pans");
         mods.apply(Kind::Keyboard, 1, 54, 1); // right shift
         assert!(mods.pan());
+        let mut off = Mods::new(&[]);
+        assert!(!off.pan(), "no pan keys: the pan is off");
+        off.apply(Kind::Keyboard, 1, 125, 1);
+        assert!(!off.pan());
     }
 }
