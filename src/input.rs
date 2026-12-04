@@ -129,6 +129,19 @@ pub fn grab(device: &File, on: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether a key of `device` is down now, so that a grab does not keep its
+/// release from the compositor.
+pub fn any_key_down(device: &File) -> io::Result<bool> {
+    let mut keys = [0u8; 96]; // KEY_MAX / 8 + 1
+                              // _IOC(_IOC_READ, 'E', 0x18, len): EVIOCGKEY
+    const EVIOCGKEY: c_ulong = 2 << 30 | 96 << 16 | 0x45 << 8 | 0x18;
+    // SAFETY: the buffer is as long as the size the request gives.
+    if unsafe { ioctl(device.as_raw_fd(), EVIOCGKEY, keys.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(keys.iter().any(|&b| b != 0))
+}
+
 const CLICKER_NAME: &str = "infinite-desktop click";
 
 /// A mouse of our own, made once: its click ends the compositor's drag of a

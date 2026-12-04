@@ -2,18 +2,21 @@
 //! compositor's config includes, and adds the include line if it is missing.
 //! The user's own config gets that one line and nothing else.
 
+mod capture;
 mod hyprland;
 mod keys;
 mod mango;
 mod niri;
+mod ui;
 mod umbriel;
 
 use crate::config;
-use keys::{Combo, ARROWS, SUPER};
+use capture::{Answer, Ask, Keys, Typed, Want};
+use keys::{Combo, ARROWS, SUPER, VIM};
 use serde_json::{json, Map, Value};
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 /// Given the user's config and our marker, the config with the include, why it
@@ -78,15 +81,25 @@ const MARKER: &str =
 /// `remove_include` takes that newline away again.
 pub const GLUED: &str = " (joined to the line above)";
 const HELP: &str =
-    "usage: infinite-desktop setup [--compositor hyprland|niri|mango|umbriel] [--remove] [--force]";
+    "usage: infinite-desktop setup [--compositor hyprland|niri|mango|umbriel] [--remove] [--force] [--type]";
 
+/// Runs setup, logging what it does to `ui::log_path()`.
 pub fn run(args: &[&str]) -> io::Result<()> {
-    let (mut forced, mut remove, mut force) = (None, false, false);
+    ui::log(&format!("setup {}", args.join(" ")));
+    run_logged(args).map_err(|e| {
+        ui::log(&format!("error: {e}"));
+        io::Error::other(format!("{e} (log: {})", ui::path(&ui::log_path())))
+    })
+}
+
+fn run_logged(args: &[&str]) -> io::Result<()> {
+    let (mut forced, mut remove, mut force, mut typed) = (None, false, false, false);
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
         match arg {
             "--remove" => remove = true,
             "--force" => force = true,
+            "--type" => typed = true,
             "--compositor" => forced = Some(*args.next().ok_or_else(|| io::Error::other(HELP))?),
             _ => return Err(io::Error::other(HELP)),
         }
@@ -110,9 +123,18 @@ pub fn run(args: &[&str]) -> io::Result<()> {
     };
     let exe = env::current_exe()?.display().to_string();
     if remove {
-        uninstall(target, &config::dir())
-    } else {
-        install(target, &config::dir(), &exe, &mut io::stdin().lock())
+        return uninstall(target, &config::dir());
+    }
+    let keys = if typed { None } else { Some(Keys::open()) };
+    match keys {
+        Some(Ok(mut keys)) => install(target, &config::dir(), &exe, &mut keys),
+        other => {
+            if let Some(Err(e)) = other {
+                ui::log(&format!("keyboard: {e}"));
+                println!("Cannot read the keyboard ({e}): type the keys instead.");
+            }
+            install(target, &config::dir(), &exe, &mut Typed(io::stdin().lock()))
+        }
     }
 }
 
@@ -142,7 +164,7 @@ fn detect() -> Option<&'static Target> {
 
 /// Asks for the keys, then writes our file, the pan and the include, all
 /// under `dir` (`$XDG_CONFIG_HOME`).
-fn install(target: &Target, dir: &Path, exe: &str, input: &mut impl BufRead) -> io::Result<()> {
+fn install(target: &Target, dir: &Path, exe: &str, input: &mut impl Ask) -> io::Result<()> {
     let (main, ours, json) = paths(target, dir);
     let text = fs::read_to_string(&main).map_err(|e| {
         io::Error::other(format!(
@@ -150,38 +172,49 @@ fn install(target: &Target, dir: &Path, exe: &str, input: &mut impl BufRead) -> 
             main.display()
         ))
     })?;
+    // before any question: nothing the answers would be lost to
+    let mut settings = read_settings(&json)?;
+    if !has_include(target, &text) {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&main)
+            .map_err(|e| io::Error::other(format!("{}: {e}", main.display())))?;
+    }
     let previous = fs::read_to_string(&ours).ok();
     let comment = target.comment;
     let kept = |name: &str| previous.as_deref().and_then(|t| saved(t, comment, name));
-    println!("Setting up infinite-desktop for {}.", target.name);
-    if previous.is_some() {
-        println!("Enter keeps the key shown, - turns the function off.");
-    } else {
-        println!("Enter leaves a function off; the keys in brackets are only examples.");
-    }
+    ui::header(target.name);
+    ui::note(input.help());
+    println!();
     let mut bound = (target.bound)(&main).unwrap_or_else(|| {
-        println!(
-            "Could not read the keys {} binds: conflicts are not checked.",
+        ui::warn(&format!(
+            "could not read the keys {} binds: conflicts are not checked",
             target.name
-        );
+        ));
         Vec::new()
     });
-    let (mut binds, mut answers) = (Vec::new(), Vec::new());
+    let before = kept("dirs").and_then(|d| saved_dirs(&d));
+    let dirs = ask_dirs(before, input)?;
+    ui::done("directions", Some(&keys::directions(&dirs)));
+    ui::log(&format!("directions = {dirs:?}"));
+    let (mut binds, mut answers) = (Vec::new(), vec![format!("dirs={}", dirs.join(","))]);
     for (name, what, arrows, example) in FUNCTIONS {
         let before = kept(name).and_then(|c| Combo::parse(&c, !arrows).ok());
-        let question = if arrows {
-            format!("{name} ({what}), modifiers + arrows")
-        } else {
-            format!("{name} ({what})")
-        };
-        let Some(combo) = ask_bind(target, &question, before, example, arrows, &bound, input)?
-        else {
+        let to = arrows.then_some(&dirs);
+        let answer = ask_bind(target, name, what, before, example, to, &bound, input)?;
+        let shown = answer.as_ref().map(|c| match arrows {
+            true => format!("{c} + {}", keys::directions(&dirs)),
+            false => c.to_string(),
+        });
+        ui::done(name, shown.as_deref());
+        ui::log(&format!("{name} = {shown:?}"));
+        let Some(combo) = answer else {
             continue;
         };
         let commands: Vec<(Combo, String)> = if arrows {
-            ARROWS
-                .iter()
-                .map(|a| (combo.with(a), format!("{name} {}", a.to_lowercase())))
+            dirs.iter()
+                .zip(ARROWS)
+                .map(|(key, a)| (combo.with(key), format!("{name} {}", a.to_lowercase())))
                 .collect()
         } else {
             vec![(combo.clone(), name.to_string())]
@@ -190,10 +223,11 @@ fn install(target: &Target, dir: &Path, exe: &str, input: &mut impl BufRead) -> 
         binds.extend(commands);
         answers.push(format!("{name}={combo}"));
     }
-    let mut settings = read_settings(&json)?;
     // the pan as it was before the first run, for --remove
     let pan_before = kept("pan-before").unwrap_or_else(|| pan_text(settings.get("pan")));
     let pan = ask_pan(pan_combo(settings.get("pan")), input)?;
+    ui::done("pan", pan.as_ref().map(Combo::to_string).as_deref());
+    println!();
     let names: Vec<String> = pan.map_or(vec![], |c| c.mod_names().map(str::to_lowercase).collect());
     settings.insert("pan".into(), json!(names));
     answers.push(format!("pan-before={pan_before}"));
@@ -208,35 +242,33 @@ fn install(target: &Target, dir: &Path, exe: &str, input: &mut impl BufRead) -> 
     }
     write(&ours, &body)?;
     write_settings(&json, &settings)?;
-    println!(
-        "\nWrote {} and the pan to {}.",
-        ours.display(),
-        json.display()
-    );
+    ui::ok(&format!("keys written to {}", ui::path(&ours)));
+    ui::ok(&format!("pan written to {}", ui::path(&json)));
     let included = if has_include(target, &text) {
-        println!("{} already includes it.", main.display());
+        ui::ok(&format!("{} already includes them", ui::path(&main)));
         true
     } else {
         match add_include(target, &text) {
             Ok(new) => {
                 write(&main, &new)?;
-                println!("Added the include to {}.", main.display());
+                ui::ok(&format!("include added to {}", ui::path(&main)));
                 true
             }
             Err(why) => {
-                println!("Could not include it: {why}.");
+                ui::warn(&format!("could not include them: {why}"));
                 false
             }
         }
     };
     if let Some(warning) = target.warn.and_then(|warn| warn(&text, exe)) {
-        println!("Warning: {warning}.");
+        ui::warn(&warning);
     }
     if included {
-        println!(
+        println!();
+        ui::note(&format!(
             "{}\nThe daemon starts with your next session; to start it now: {exe} daemon &",
             target.reload
-        );
+        ));
     }
     Ok(())
 }
@@ -264,35 +296,31 @@ pub fn sh(word: &str) -> String {
     }
 }
 
-/// Asks until the answer is a valid key that is free or kept anyway.
+/// Asks until the answer is a key that is free or kept anyway.
+#[allow(clippy::too_many_arguments)]
 fn ask_bind(
     target: &Target,
-    question: &str,
+    name: &str,
+    what: &str,
     before: Option<Combo>,
     example: &str,
-    arrows: bool,
+    dirs: Option<&[String; 4]>,
     bound: &[Combo],
-    input: &mut impl BufRead,
+    input: &mut impl Ask,
 ) -> io::Result<Option<Combo>> {
     let shown = before
         .as_ref()
-        .map_or(format!("[e.g. {example}]"), |c| format!("[{c}]"));
+        .map_or(format!("e.g. {example}"), |c| format!("now {c}"));
+    let want = dirs.map_or(Want::Key, Want::Arrows);
     loop {
-        let combo = match ask(&format!("{question} {shown}: "), input)?.as_str() {
-            "" => return Ok(before),
-            "-" => return Ok(None),
-            text => match Combo::parse(text, !arrows) {
-                Ok(combo) => combo,
-                Err(e) => {
-                    println!("  {e}");
-                    continue;
-                }
-            },
+        let combo = match input.combo(name, what, &shown, want)? {
+            Answer::Keep => return Ok(before),
+            Answer::Off => return Ok(None),
+            Answer::Combo(combo) => combo,
         };
-        let keys: Vec<Combo> = if arrows {
-            ARROWS.iter().map(|a| combo.with(a)).collect()
-        } else {
-            vec![combo.clone()]
+        let keys: Vec<Combo> = match dirs {
+            Some(dirs) => dirs.iter().map(|d| combo.with(d)).collect(),
+            None => vec![combo.clone()],
         };
         let taken: Vec<String> = keys
             .iter()
@@ -302,17 +330,14 @@ fn ask_bind(
         if taken.is_empty() {
             return Ok(Some(combo));
         }
-        println!(
-            "  {} already bound ({}).",
+        ui::warn(&format!(
+            "{name}: {} already bound ({})",
             taken.join(", "),
             target.duplicate
-        );
-        match ask(
-            "  (a) another key  (b) keep anyway  (c) turn it off [a]: ",
-            input,
-        )?
-        .as_str()
-        {
+        ));
+        let choice = input.choice("    (a) another key  (b) keep anyway  (c) turn it off [a]: ")?;
+        ui::erase(2);
+        match choice.as_str() {
             "b" => return Ok(Some(combo)),
             "c" => return Ok(None),
             _ => {}
@@ -320,37 +345,84 @@ fn ask_bind(
     }
 }
 
-/// The pan modifiers, None when the pan is off; `before` is config.json's.
-fn ask_pan(before: Option<Combo>, input: &mut impl BufRead) -> io::Result<Option<Combo>> {
-    let shown = before
-        .as_ref()
-        .map_or("[e.g. Super+Alt]".to_string(), |c| format!("[{c}]"));
+/// The four direction keys (left, right, up, down): the arrows, vim's, or
+/// four of the user's, for keyboards without arrows.
+fn ask_dirs(before: Option<[String; 4]>, input: &mut impl Ask) -> io::Result<[String; 4]> {
+    let owned = |keys: [&str; 4]| keys.map(String::from);
+    let before = before.unwrap_or_else(|| owned(ARROWS));
+    let shown = format!("now {}", keys::directions(&before));
+    ui::question(
+        "directions",
+        "for navigate, move, resize, move-tiled",
+        &shown,
+    );
     loop {
-        let answer = ask(
-            &format!("pan (held while moving the mouse), modifiers {shown}: "),
-            input,
+        let choice = input.choice(
+            "    (a) arrows ←→↑↓  (v) vim H/L/K/J  (o) your own four keys [Enter keeps]: ",
         )?;
-        let combo = match answer.as_str() {
+        ui::erase(2);
+        match choice.as_str() {
             "" => return Ok(before),
-            "-" => return Ok(None),
-            text => Combo::parse(text, false),
-        };
-        match combo {
-            Ok(c) if c.mods == SUPER => println!("  Super alone is the drag; add another modifier"),
-            Ok(c) => return Ok(Some(c)),
-            Err(e) => println!("  {e}"),
+            "a" => return Ok(owned(ARROWS)),
+            "v" => return Ok(owned(VIM)),
+            "o" => {}
+            _ => {
+                ui::question(
+                    "directions",
+                    "for navigate, move, resize, move-tiled",
+                    &shown,
+                );
+                continue;
+            }
         }
+        let mut dirs: Vec<String> = Vec::new();
+        for side in ["left", "right", "up", "down"] {
+            loop {
+                let key = match input.combo(side, "direction key, pressed alone", "", Want::Bare)? {
+                    Answer::Combo(Combo { key: Some(key), .. }) => key,
+                    _ => continue,
+                };
+                if dirs.contains(&key) {
+                    ui::warn("already taken by another direction");
+                    continue;
+                }
+                dirs.push(key);
+                break;
+            }
+        }
+        return Ok([0, 1, 2, 3].map(|i| dirs[i].clone()));
     }
 }
 
-fn ask(question: &str, input: &mut impl BufRead) -> io::Result<String> {
-    print!("{question}");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    if input.read_line(&mut line)? == 0 {
-        return Err(io::Error::other("setup cancelled, nothing written"));
+/// Direction keys saved as `h,l,k,j`.
+fn saved_dirs(text: &str) -> Option<[String; 4]> {
+    let keys: Vec<String> = text
+        .split(',')
+        .map(|k| keys::key_name(k).map(String::from))
+        .collect::<Option<_>>()?;
+    keys.try_into().ok()
+}
+
+/// The pan modifiers, None when the pan is off; `before` is config.json's.
+fn ask_pan(before: Option<Combo>, input: &mut impl Ask) -> io::Result<Option<Combo>> {
+    let shown = before
+        .as_ref()
+        .map_or("e.g. Super+Alt".to_string(), |c| format!("now {c}"));
+    loop {
+        match input.combo(
+            "pan",
+            "held while moving the mouse",
+            &shown,
+            Want::Modifiers,
+        )? {
+            Answer::Keep => return Ok(before),
+            Answer::Off => return Ok(None),
+            Answer::Combo(c) if c.mods == SUPER => {
+                ui::warn("Super alone is the drag: add another modifier")
+            }
+            Answer::Combo(c) => return Ok(Some(c)),
+        }
     }
-    Ok(line.trim().to_string())
 }
 
 /// The value saved for `name` in our file's `keys:` line.
@@ -584,25 +656,26 @@ mod tests {
             ask_bind(
                 &niri::TARGET,
                 "q",
+                "",
                 None,
                 "",
                 arrows,
                 bound,
-                &mut answers.as_bytes(),
+                &mut Typed(answers.as_bytes()),
             )
             .unwrap()
         };
         let d = Combo::parse("Super+D", true).unwrap();
         let bound = [d.clone()];
-        assert_eq!(ask("Super+D\nb\n", false, &bound), Some(d));
+        assert_eq!(ask("Super+D\nb\n", None, &bound), Some(d));
         assert_eq!(
-            ask("Super+D\na\nsuper+x\n", false, &bound),
+            ask("Super+D\na\nsuper+x\n", None, &bound),
             Some(Combo::parse("Super+X", true).unwrap())
         );
-        assert_eq!(ask("Super+D\nc\n", false, &bound), None);
+        assert_eq!(ask("Super+D\nc\n", None, &bound), None);
         let left = [keys::bound(SUPER, "Left")];
         assert_eq!(
-            ask("bad\nSuper\nb\n", true, &left),
+            ask("bad\nSuper\nb\n", Some(&ARROWS.map(String::from)), &left),
             Some(Combo::parse("Super", false).unwrap())
         );
     }
@@ -614,11 +687,12 @@ mod tests {
             ask_bind(
                 &niri::TARGET,
                 "q",
+                "",
                 before,
                 "",
-                true,
+                Some(&ARROWS.map(String::from)),
                 &[],
-                &mut answers.as_bytes(),
+                &mut Typed(answers.as_bytes()),
             )
         };
         assert_eq!(
@@ -642,10 +716,17 @@ mod tests {
         fs::write(&json, settings).unwrap();
 
         // toggle on Super+D, taken: another key; Enter keeps config.json's pan
-        let answers = "Super\n\n\n\nSuper+D\na\nSuper+T\n\n\n";
-        install(&niri::TARGET, &dir, "/bin/i", &mut answers.as_bytes()).unwrap();
+        let answers = "v\nSuper\n\n\n\nSuper+D\na\nSuper+T\n\n\n";
+        install(
+            &niri::TARGET,
+            &dir,
+            "/bin/i",
+            &mut Typed(answers.as_bytes()),
+        )
+        .unwrap();
         let written = fs::read_to_string(&ours).unwrap();
-        assert!(written.contains("Super+Left { spawn \"/bin/i\" \"navigate\" \"left\"; }"));
+        assert!(written.contains("Super+H { spawn \"/bin/i\" \"navigate\" \"left\"; }"));
+        assert!(written.contains("dirs=h,l,k,j"));
         assert!(written.contains("Super+T { spawn \"/bin/i\" \"toggle\"; }"));
         assert!(written.contains("pan-before=Super+Shift"));
         assert!(fs::read_to_string(&main).unwrap().starts_with(config));
@@ -655,7 +736,7 @@ mod tests {
             &niri::TARGET,
             &dir,
             "/bin/i",
-            &mut "\n\n\n\n\n\n-\n".as_bytes(),
+            &mut Typed("\n\n\n\n\n\n\n-\n".as_bytes()),
         )
         .unwrap();
         assert_eq!(

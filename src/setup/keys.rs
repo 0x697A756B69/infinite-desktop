@@ -26,6 +26,27 @@ pub struct Combo {
 }
 
 pub const ARROWS: [&str; 4] = ["Left", "Right", "Up", "Down"];
+/// H, J, K and L as left, right, up, down, as in vim.
+pub const VIM: [&str; 4] = ["h", "l", "k", "j"];
+
+/// Direction keys for display: `←→↑↓` for the arrows, else `H/L/K/J`.
+pub fn directions(dirs: &[String; 4]) -> String {
+    if dirs.iter().zip(ARROWS).all(|(d, a)| d == a) {
+        "←→↑↓".into()
+    } else {
+        let names: Vec<String> = dirs
+            .iter()
+            .map(|d| {
+                Combo {
+                    mods: 0,
+                    key: Some(d.clone()),
+                }
+                .plus()
+            })
+            .collect();
+        names.join("/")
+    }
+}
 
 impl Combo {
     /// `Super+Shift` (with `key` false) or `Super+D` (with `key` true).
