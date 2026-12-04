@@ -166,6 +166,16 @@ python3 tests/capture.py   # regenerate tests/cases/*.json from the original Pyt
 
 The tests in `tests/cases/` are captured from the original scripts, so the port is checked against what they actually did.
 
+## Something went wrong
+
+Each part of infinite-desktop keeps a log in `~/.local/state/infinite-desktop/` (`$XDG_STATE_HOME` when set), with the time in UTC and the version on its first line:
+
+- `daemon.log`: the daemon, written anew each time it starts: the compositor it found, its settings, the keyboards and mice it reads, and every error.
+- `commands.log`: one line per command (`navigate`, `toggle`…) and how it ended; past 256 KiB its older half goes.
+- `setup.log`: the last `setup`: the keymap, the keyboards grabbed, each key read and each answer.
+
+When something does not work, attach these files to the issue, with the compositor and its version.
+
 ## License
 
 MIT

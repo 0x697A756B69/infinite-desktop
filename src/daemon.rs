@@ -110,6 +110,10 @@ impl Mods {
 }
 
 pub fn run(speed: f64, pan: &[Modifier], gap: i32) -> io::Result<()> {
+    crate::log::line(&format!(
+        "compositor {}, speed {speed}, pan {pan:?}, gap {gap}",
+        compositor::name()
+    ));
     let (tx, rx) = mpsc::channel();
     let watch = input::watch(Path::new("/dev/input"))?;
     restore(); // in case the daemon died mid-pan or zoomed out
@@ -122,7 +126,7 @@ pub fn run(speed: f64, pan: &[Modifier], gap: i32) -> io::Result<()> {
     let mut track = None; // a window to glide to, once the gesture is over
                           // without it, a drag never zooms out by itself
     let mut clicker = input::Clicker::new()
-        .map_err(|e| eprintln!("infinite-desktop: /dev/uinput: {e}"))
+        .map_err(|e| crate::log::error(&format!("/dev/uinput: {e}")))
         .ok();
     loop {
         match track
@@ -138,7 +142,7 @@ pub fn run(speed: f64, pan: &[Modifier], gap: i32) -> io::Result<()> {
             }
             Ok(Msg::Track(id)) => {
                 if let Err(e) = glide_to(&rx, &mut mods, &id, &mut track) {
-                    eprintln!("infinite-desktop: {e}");
+                    crate::log::error(&format!("{e}"));
                     restore();
                 }
                 if !mods.active() {
@@ -148,7 +152,7 @@ pub fn run(speed: f64, pan: &[Modifier], gap: i32) -> io::Result<()> {
             Err(_) => return Err(io::Error::other("input scanner stopped")),
         }
         if let Err(e) = gesture(&rx, &mut mods, &mice, &mut clicker, speed, &mut track) {
-            eprintln!("infinite-desktop: {e}");
+            crate::log::error(&format!("{e}"));
             restore();
         }
         grab(&mice, false); // even when the gesture failed mid-pan
@@ -340,7 +344,7 @@ fn gesture(
                 match Zoom::open(c, ahead.take()) {
                     Ok(opened) => zoom = Some(opened),
                     Err(e) => {
-                        eprintln!("infinite-desktop: zoom: {e}");
+                        crate::log::error(&format!("zoom: {e}"));
                         c.animate(Animation::Layers, true)?;
                         (target, fitting) = (1.0, false);
                     }
@@ -458,7 +462,7 @@ fn gesture(
                                     (depth, extra) = (f64::from(stick.depth()), 0.0);
                                     fitting = false;
                                 }
-                                Err(e) => eprintln!("infinite-desktop: zoom: {e}"),
+                                Err(e) => crate::log::error(&format!("zoom: {e}")),
                             }
                             last = Instant::now(); // the capture is no step of the zoom
                             Vec::new()
@@ -616,7 +620,7 @@ impl Ahead {
         let mut overlay = match made {
             Ok(overlay) => overlay,
             Err(e) => {
-                eprintln!("infinite-desktop: zoom: {e}");
+                crate::log::error(&format!("zoom: {e}"));
                 return Ok(None);
             }
         };
@@ -728,7 +732,7 @@ impl Drop for Zoom {
             let shown = compositor::open()
                 .and_then(|mut c| unhide(&mut *c, &self.hidden, (0, 0), &[], None));
             if let Err(e) = shown {
-                eprintln!("infinite-desktop: windows left hidden: {e}");
+                crate::log::error(&format!("windows left hidden: {e}"));
             }
         }
     }
@@ -856,7 +860,7 @@ fn restore() {
 fn grab(mice: &Mice, on: bool) {
     for (path, mouse) in mice.lock().unwrap().iter() {
         match input::grab(mouse, on) {
-            Err(e) if on => eprintln!("infinite-desktop: {}: {e}", path.display()),
+            Err(e) if on => crate::log::error(&format!("{}: {e}", path.display())),
             _ => {} // giving back a mouse that was not taken fails harmlessly
         }
     }
@@ -867,7 +871,7 @@ fn grab(mice: &Mice, on: bool) {
 fn logged<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Err(e) if e.kind() == ErrorKind::Other => {
-            eprintln!("infinite-desktop: {e}");
+            crate::log::error(&format!("{e}"));
             Ok(None)
         }
         result => result.map(Some),
@@ -879,7 +883,7 @@ fn watch_windows(tx: &Sender<Msg>, gap: i32) {
     let mut wait = Duration::from_secs(1);
     loop {
         if let Err(e) = follow_windows(tx, gap, &mut wait) {
-            eprintln!("infinite-desktop: windows: {e}");
+            crate::log::error(&format!("windows: {e}"));
         }
         thread::sleep(wait);
         wait = (wait * 2).min(Duration::from_secs(30));
@@ -900,7 +904,7 @@ fn follow_windows(tx: &Sender<Msg>, gap: i32, wait: &mut Duration) -> io::Result
                     .send(Msg::Track(w.id.clone()))
                     .map_err(io::Error::other)?,
                 Ok(false) => {}
-                Err(e) => eprintln!("infinite-desktop: {}: {e}", w.app_id),
+                Err(e) => crate::log::error(&format!("{}: {e}", w.app_id)),
             }
             // floated now: a window opening right after it still finds a canvas
             if let Some(landed) = now.iter_mut().find(|n| n.id == w.id) {
@@ -952,11 +956,15 @@ fn scanner(mut watch: File, tx: Sender<Msg>, mice: Mice) {
             }
             match File::open(&path) {
                 Ok(file) => {
-                    eprintln!("{}: {}", format!("{kind:?}").to_lowercase(), path.display());
+                    crate::log::note(&format!(
+                        "{}: {}",
+                        format!("{kind:?}").to_lowercase(),
+                        path.display()
+                    ));
                     if kind == Kind::Mouse {
                         match file.try_clone() {
                             Ok(copy) => drop(mice.lock().unwrap().insert(path.clone(), copy)),
-                            Err(e) => eprintln!("infinite-desktop: {}: {e}", path.display()),
+                            Err(e) => crate::log::error(&format!("{}: {e}", path.display())),
                         }
                     }
                     let tx = tx.clone();
@@ -964,13 +972,13 @@ fn scanner(mut watch: File, tx: Sender<Msg>, mice: Mice) {
                 }
                 Err(e) => {
                     if failed.insert(path.clone()) {
-                        eprintln!("infinite-desktop: {}: {e}", path.display());
+                        crate::log::error(&format!("{}: {e}", path.display()));
                     }
                 }
             }
         }
         if let Err(e) = watch.read(&mut [0; 4096]) {
-            eprintln!("infinite-desktop: /dev/input: {e}");
+            crate::log::error(&format!("/dev/input: {e}"));
             return;
         }
         thread::sleep(SETTLE);

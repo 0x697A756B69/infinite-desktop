@@ -83,12 +83,11 @@ pub const GLUED: &str = " (joined to the line above)";
 const HELP: &str =
     "usage: infinite-desktop setup [--compositor hyprland|niri|mango|umbriel] [--remove] [--force] [--type]";
 
-/// Runs setup, logging what it does to `ui::log_path()`.
+/// Runs setup; an error names the log, setup.log.
 pub fn run(args: &[&str]) -> io::Result<()> {
-    ui::log(&format!("setup {}", args.join(" ")));
     run_logged(args).map_err(|e| {
-        ui::log(&format!("error: {e}"));
-        io::Error::other(format!("{e} (log: {})", ui::path(&ui::log_path())))
+        let log = crate::log::dir().join("setup.log");
+        io::Error::other(format!("{e} (log: {})", ui::path(&log)))
     })
 }
 
@@ -130,7 +129,7 @@ fn run_logged(args: &[&str]) -> io::Result<()> {
         Some(Ok(mut keys)) => install(target, &config::dir(), &exe, &mut keys),
         other => {
             if let Some(Err(e)) = other {
-                ui::log(&format!("keyboard: {e}"));
+                crate::log::line(&format!("keyboard: {e}"));
                 println!("Cannot read the keyboard ({e}): type the keys instead.");
             }
             install(target, &config::dir(), &exe, &mut Typed(io::stdin().lock()))
@@ -196,7 +195,7 @@ fn install(target: &Target, dir: &Path, exe: &str, input: &mut impl Ask) -> io::
     let before = kept("dirs").and_then(|d| saved_dirs(&d));
     let dirs = ask_dirs(before, input)?;
     ui::done("directions", Some(&keys::directions(&dirs)));
-    ui::log(&format!("directions = {dirs:?}"));
+    crate::log::line(&format!("directions = {dirs:?}"));
     let (mut binds, mut answers) = (Vec::new(), vec![format!("dirs={}", dirs.join(","))]);
     for (name, what, arrows, example) in FUNCTIONS {
         let before = kept(name).and_then(|c| Combo::parse(&c, !arrows).ok());
@@ -207,7 +206,7 @@ fn install(target: &Target, dir: &Path, exe: &str, input: &mut impl Ask) -> io::
             false => c.to_string(),
         });
         ui::done(name, shown.as_deref());
-        ui::log(&format!("{name} = {shown:?}"));
+        crate::log::line(&format!("{name} = {shown:?}"));
         let Some(combo) = answer else {
             continue;
         };

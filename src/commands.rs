@@ -37,7 +37,7 @@ pub fn toggle(gap: i32) -> io::Result<()> {
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
-            eprintln!("toggle already running");
+            crate::log::note("toggle already running");
             return Ok(());
         }
         Err(TryLockError::Error(e)) => return Err(e),

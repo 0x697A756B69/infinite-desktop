@@ -137,7 +137,7 @@ impl Keys {
     pub fn open() -> io::Result<Keys> {
         let keymap = keymap()?;
         let names = names(&keymap);
-        ui::log(&format!(
+        crate::log::line(&format!(
             "keymap: {} bytes, {} keys named, code 16 = {:?}",
             keymap.len(),
             names.len(),
@@ -150,7 +150,7 @@ impl Keys {
             .filter(|(_, kind)| *kind == Kind::Keyboard)
         {
             let opened = File::open(&path);
-            ui::log(&format!(
+            crate::log::line(&format!(
                 "keyboard {}: {:?}",
                 path.display(),
                 opened.as_ref().map(|_| "open")
@@ -183,7 +183,7 @@ impl Keys {
         for device in &keys.devices {
             input::grab(device, true)?;
         }
-        ui::log(&format!("grabbed {} keyboards", keys.devices.len()));
+        crate::log::line(&format!("grabbed {} keyboards", keys.devices.len()));
         Ok(keys)
     }
 
@@ -205,7 +205,7 @@ impl Keys {
                     return Err(io::Error::other("the keyboards went away"))
                 }
             };
-            ui::log(&format!("key {code} {value}"));
+            crate::log::line(&format!("key {code} {value}"));
             if self.altgr && code == input::KEY_RIGHTALT {
                 if value == 1 {
                     self.said = Some("AltGr is not Alt in shortcuts: use the left Alt");
@@ -296,7 +296,7 @@ impl Drop for Keys {
         for device in &self.devices {
             let _ = input::grab(device, false);
         }
-        ui::log("keyboards released");
+        crate::log::line("keyboards released");
     }
 }
 

@@ -3,6 +3,7 @@ mod compositor;
 mod config;
 mod daemon;
 mod input;
+mod log;
 mod logic;
 mod overlay;
 mod setup;
@@ -17,6 +18,12 @@ const USAGE: &str = "usage: infinite-desktop daemon [speed]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.first() {
+        Some(&"daemon") => log::open("daemon.log", true),
+        Some(&"setup") => log::open("setup.log", true),
+        _ => log::open("commands.log", false),
+    }
+    log::line(&format!("{} {}", env!("CARGO_PKG_VERSION"), args.join(" ")));
     let result = match args.as_slice() {
         ["daemon"] => config::load().and_then(|c| daemon::run(c.speed, &c.pan, c.gap)),
         ["daemon", speed] => match speed.parse() {
@@ -33,15 +40,19 @@ fn main() -> ExitCode {
         _ => return usage(),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            log::line("ok");
+            ExitCode::SUCCESS
+        }
         Err(e) => {
-            eprintln!("infinite-desktop: {e}");
+            log::error(&e.to_string());
             ExitCode::FAILURE
         }
     }
 }
 
 fn usage() -> ExitCode {
+    log::line("usage error");
     eprintln!("{USAGE}");
     ExitCode::FAILURE
 }

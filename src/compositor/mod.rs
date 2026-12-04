@@ -101,6 +101,21 @@ macro_rules! pick {
     };
 }
 
+/// The name of the compositor in use, as `pick!` finds it.
+pub fn name() -> &'static str {
+    if hyprland::Conn::running() {
+        "hyprland"
+    } else if niri::Conn::running() {
+        "niri"
+    } else if mango::Conn::running() {
+        "mango"
+    } else if labwc::Conn::running() {
+        "labwc"
+    } else {
+        "umbriel"
+    }
+}
+
 /// A connection to the compositor in use.
 pub fn open() -> io::Result<Box<dyn Compositor>> {
     Ok(pick!(open))

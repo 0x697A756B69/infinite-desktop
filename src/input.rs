@@ -68,7 +68,7 @@ pub fn scan() -> Vec<(PathBuf, Kind)> {
     let dir = match fs::read_dir("/sys/class/input") {
         Ok(dir) => dir,
         Err(e) => {
-            eprintln!("infinite-desktop: /sys/class/input: {e}");
+            crate::log::error(&format!("/sys/class/input: {e}"));
             return Vec::new();
         }
     };

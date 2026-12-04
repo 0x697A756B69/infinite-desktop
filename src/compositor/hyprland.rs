@@ -348,7 +348,7 @@ fn color(option: &Value) -> [u8; 4] {
 /// still opens, drawn a little off.
 fn number(value: &Value, name: &str, default: f64) -> f64 {
     value.as_f64().unwrap_or_else(|| {
-        eprintln!("infinite-desktop: hyprland option {name} unreadable");
+        crate::log::error(&format!("hyprland option {name} unreadable"));
         default
     })
 }
