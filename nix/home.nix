@@ -4,8 +4,7 @@
 # with require("infinite-desktop") from hyprland.lua; for niri it writes
 # ~/.config/niri/infinite-desktop.kdl, included at the end of config.kdl; for
 # mango it writes ~/.config/mango/infinite-desktop.conf, sourced at the top of
-# its config; for labwc it needs Home Manager's labwc module, which writes
-# rc.xml and autostart.
+# its config.
 self: {
   config,
   options,
@@ -57,26 +56,6 @@ self: {
       then "SUPER"
       else lib.toUpper s) (lib.init parts);
   in "${if mods == [] then "NONE" else lib.concatStringsSep "+" mods},${lib.last parts}";
-  # "Mod+Shift+Left" → "W-S-Left": Mod and Super are W, then S, C, A; a letter in lower case
-  labwcCombo = combo: let
-    parts = lib.splitString "+" combo;
-    letters = {
-      Mod = "W";
-      Super = "W";
-      Shift = "S";
-      Ctrl = "C";
-      Alt = "A";
-    };
-    key = lib.last parts;
-  in
-    lib.concatStringsSep "-" (map (s: letters.${s} or s) (lib.init parts)
-      ++ [
-        (
-          if lib.stringLength key == 1
-          then lib.toLower key
-          else key
-        )
-      ]);
   combo = lib.types.nullOr lib.types.nonEmptyStr;
   comboOption = default: description:
     lib.mkOption {
@@ -94,7 +73,7 @@ in {
       description = "The infinite-desktop package.";
     };
     compositor = lib.mkOption {
-      type = lib.types.enum ["umbriel" "hyprland" "niri" "mango" "labwc"];
+      type = lib.types.enum ["umbriel" "hyprland" "niri" "mango"];
       default = "umbriel";
       description = "Where to start the daemon and bind the keys.";
     };
@@ -191,21 +170,6 @@ in {
         ''
         + lib.concatMapStrings (b: "bind=${mangoCombo b.combo},spawn,${exe} ${b.command}\n") binds;
     })
-    # labwc has no include: through Home Manager's labwc module, last so
-    # that our keys replace the ones bound before
-    (lib.optionalAttrs (options ? wayland.windowManager.labwc) (lib.mkIf (cfg.compositor == "labwc") {
-      wayland.windowManager.labwc = {
-        autostart = ["${exe} daemon &"];
-        rc.keyboard.keybind = lib.mkAfter (map (b: {
-            "@key" = labwcCombo b.combo;
-            action = {
-              "@name" = "Execute";
-              "@command" = "${exe} ${b.command}";
-            };
-          })
-          binds);
-      };
-    }))
     # only with Umbriel's module, so that Hyprland users need not have it
     (lib.optionalAttrs (options ? programs.umbriel) (lib.mkIf (cfg.compositor == "umbriel") {
       programs.umbriel.settings = {

@@ -1,7 +1,6 @@
 //! What the daemon and the commands ask of a compositor, and the one in use.
 
 pub mod hyprland;
-pub mod labwc;
 pub mod mango;
 pub mod niri;
 pub mod umbriel;
@@ -84,7 +83,7 @@ pub enum Animation {
     Layers, // layer surfaces showing up: the zoomed-out view
 }
 
-/// Picks the compositor in use: Hyprland, niri, mango, labwc, else Umbriel.
+/// Picks the compositor in use: Hyprland, niri, mango, else Umbriel.
 macro_rules! pick {
     ($f:ident) => {
         if hyprland::Conn::running() {
@@ -93,8 +92,6 @@ macro_rules! pick {
             Box::new(niri::Conn::$f()?)
         } else if mango::Conn::running() {
             Box::new(mango::Conn::$f()?)
-        } else if labwc::Conn::running() {
-            Box::new(labwc::Conn::$f()?)
         } else {
             Box::new(umbriel::Conn::$f()?)
         }
@@ -109,8 +106,6 @@ pub fn name() -> &'static str {
         "niri"
     } else if mango::Conn::running() {
         "mango"
-    } else if labwc::Conn::running() {
-        "labwc"
     } else {
         "umbriel"
     }
