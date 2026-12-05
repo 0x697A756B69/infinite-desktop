@@ -317,15 +317,20 @@ pub fn toggle(saved: &mut Saved, workspace: &str, windows: &[Window]) -> Vec<Act
         }));
         return actions;
     }
-    let floating: Vec<&Window> = here.clone().filter(|w| w.floating).collect();
-    if floating.is_empty() {
-        return here.map(toggle_floating).collect();
+    if !is_canvas(windows, workspace) {
+        return here.filter(|w| !w.floating).map(toggle_floating).collect();
     }
-    let positions = floating
-        .iter()
-        .map(|w| (w.id.clone(), SavedWindow::from(*w)));
+    let positions = here.clone().map(|w| (w.id.clone(), SavedWindow::from(w)));
     saved.insert(workspace.to_string(), positions.collect());
-    floating.iter().map(|w| toggle_floating(w)).collect()
+    here.map(toggle_floating).collect()
+}
+
+/// A canvas is a workspace whose windows all float: one that floats among
+/// tiles (a dialog, a window the config keeps floating) leaves the others to
+/// the canvas. An empty workspace is none.
+pub fn is_canvas(windows: &[Window], workspace: &str) -> bool {
+    let mut here = windows.iter().filter(|w| w.workspace == workspace);
+    here.clone().next().is_some() && here.all(|w| w.floating)
 }
 
 /// Lays the windows out in a loose cloud around `center`: the focused one in
@@ -1069,9 +1074,35 @@ mod tests {
     fn toggle_matches_python() {
         for mut c in cases("toggle") {
             let got = toggle(&mut c.saved_before, "DP-3:1", &c.windows);
+            if c.name == "tile_saves_floating" {
+                // floating and tiled windows mixed: the Python tiles the
+                // floating ones, we float the tiled ones (a canvas is all
+                // floating)
+                let t1 = Action::ToggleFloating {
+                    window: "t1".into(),
+                };
+                assert_eq!(got, vec![t1]);
+                assert!(!c.saved_before.contains_key("DP-3:1"));
+                continue;
+            }
             assert_eq!(got, c.expected, "{}", c.name);
             assert_eq!(c.saved_before, c.saved_after, "{}", c.name);
         }
+    }
+
+    #[test]
+    fn toggle_tiles_a_canvas_and_keeps_its_places() {
+        let windows = [win("a", 100, 200, 800, 600), win("b", -50, 0, 400, 300)];
+        let mut saved = Saved::default();
+        let got = toggle(&mut saved, "1", &windows);
+        let float = |id: &str| Action::ToggleFloating { window: id.into() };
+        assert_eq!(got, vec![float("a"), float("b")]);
+        let kept = &saved["1"];
+        assert_eq!((kept["a"].x, kept["a"].y), (100, 200));
+        assert_eq!((kept["b"].x, kept["b"].y), (-50, 0));
+        // an empty workspace is no canvas: nothing kept, nothing to do
+        assert!(toggle(&mut saved, "2", &windows).is_empty());
+        assert!(!saved.contains_key("2"));
     }
 
     #[derive(Deserialize)]

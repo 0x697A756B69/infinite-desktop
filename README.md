@@ -36,7 +36,7 @@ nix build
 
 or use the flake's `packages.default` from your system configuration. Without Nix, `cargo build --release` works too.
 
-The daemon reads `/dev/input/event*` directly, so your user must be in the `input` group.
+The daemon reads `/dev/input/event*` directly, so your user must be in the `input` group. It also opens `/dev/uinput` for a virtual mouse (Super+drag at the edge), which many distributions keep for root: `setup` says how to give it to the `input` group, and on NixOS `hardware.uinput.enable = true;` gives it to the `uinput` group, which your user then joins.
 
 On Umbriel: Umbriel keeps at least a quarter of every floating window on screen, which stops the canvas at its edges. Build Umbriel with a patch that lifts that limit (the author's is `floating-offscreen.patch` in their NixOS configuration).
 

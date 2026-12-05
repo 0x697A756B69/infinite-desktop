@@ -452,6 +452,8 @@ fn lua(action: &Action, workspace: &str) -> String {
         // `swapcol r` on the last column wraps round: count the swaps
         Action::ColumnMoveToLast => r#"do
   local a = hl.get_active_window()
+  -- a window the config keeps floating has no column
+  if not (a and a.layout and a.layout.column) then return end
   local last = a.layout.column.index
   for _, w in ipairs(hl.get_windows()) do
     if w.workspace.name == a.workspace.name and w.layout and w.layout.column then

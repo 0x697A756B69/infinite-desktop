@@ -53,9 +53,7 @@ pub fn toggle(gap: i32) -> io::Result<()> {
         .unwrap_or_default();
     let before = saved.clone();
     let positions = saved.get(&workspace).cloned();
-    let floating = windows
-        .iter()
-        .any(|w| w.floating && w.workspace == workspace);
+    let floating = logic::is_canvas(&windows, &workspace);
     // to the tiling: columns the way the canvas stands now
     let columns = if positions.is_none() && floating {
         logic::canvas_columns(&windows, &workspace, conn.tiling_width()?)
@@ -71,13 +69,13 @@ pub fn toggle(gap: i32) -> io::Result<()> {
         Some(positions) => to_canvas(conn, &windows, &workspace, actions, &positions, gap),
         None if floating => to_columns(conn, &workspace, actions, &columns, focused.as_deref()),
         None if !conn.centres_floats() => conn.send(&actions),
-        // all tiled and no place kept: each window stays where it is tiled,
-        // which mango forgets as it floats them (it centres them all, one on
+        // no place kept: each tiled window stays where it is tiled, which
+        // mango forgets as it floats them (it centres them all, one on
         // another)
         None => {
             let here: Vec<&Window> = windows
                 .iter()
-                .filter(|w| w.workspace == workspace)
+                .filter(|w| w.workspace == workspace && !w.floating)
                 .collect();
             actions.extend(here.iter().map(|w| Action::MoveTo {
                 window: w.id.clone(),

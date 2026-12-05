@@ -137,6 +137,48 @@ fn run_logged(args: &[&str]) -> io::Result<()> {
     }
 }
 
+/// Says how to give the daemon what it opens: the keyboards and mice in
+/// /dev/input (the pan, Super+drag) and /dev/uinput (its virtual mouse,
+/// Super+drag at the edge). Many distributions keep uinput for root.
+fn access_warnings() {
+    let events: Vec<_> = fs::read_dir("/dev/input")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("event"))
+        .collect();
+    if events.is_empty() {
+        crate::log::line("/dev/input: no event device");
+        ui::warn(
+            "no keyboard or mouse in /dev/input: the daemon will not see the pan or Super+drag",
+        );
+    } else if !events.iter().any(|e| fs::File::open(e.path()).is_ok()) {
+        crate::log::line("/dev/input: no event device readable");
+        ui::warn("the daemon cannot read /dev/input: join the input group, then log in again");
+        ui::note("  sudo usermod -aG input $USER");
+    }
+    let load = "  echo uinput | sudo tee /etc/modules-load.d/uinput.conf";
+    match fs::OpenOptions::new().write(true).open("/dev/uinput") {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            crate::log::line("/dev/uinput: missing");
+            ui::warn(
+                "no /dev/uinput (Super+drag at the edge): load the uinput module, now and at boot",
+            );
+            ui::note("  sudo modprobe uinput");
+            ui::note(load);
+        }
+        Err(e) => {
+            crate::log::line(&format!("/dev/uinput: {e}"));
+            ui::warn("the daemon cannot open /dev/uinput (Super+drag at the edge): give it to the input group, then reboot");
+            ui::note(
+                r#"  echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/60-infinite-desktop.rules"#,
+            );
+            ui::note(load);
+        }
+    }
+}
+
 fn supported() -> String {
     let names: Vec<&str> = TARGETS.iter().map(|t| t.name).collect();
     format!("setup knows {}", names.join(", "))
@@ -183,6 +225,7 @@ fn install(target: &Target, dir: &Path, exe: &str, input: &mut impl Ask) -> io::
     let comment = target.comment;
     let kept = |name: &str| previous.as_deref().and_then(|t| saved(t, comment, name));
     ui::header(target.name);
+    access_warnings();
     ui::note(input.help());
     println!();
     let mut bound = (target.bound)(&main).unwrap_or_else(|| {
