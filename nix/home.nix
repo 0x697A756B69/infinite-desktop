@@ -28,9 +28,10 @@ self: {
       combo = withModifier combo;
       inherit command;
     };
+  # kb.directions holds the keys for left, right, up and down, in that order
   arrows = mods: command:
-    lib.concatMap (key: bind (lib.mapNullable (m: "${m}+${key}") mods) "${command} ${lib.toLower key}")
-    ["Left" "Right" "Up" "Down"];
+    lib.concatLists (lib.zipListsWith (key: dir: bind (lib.mapNullable (m: "${m}+${key}") mods) "${command} ${dir}")
+      kb.directions ["left" "right" "up" "down"]);
   binds = lib.optionals kb.enable (
     arrows kb.navigate "navigate"
     ++ arrows kb.move "move"
@@ -120,6 +121,16 @@ in {
           Replaces Mod in every key combination below. Mod is Super on every
           compositor; with modifier = "Alt" and moveTiled = "Mod+Alt",
           move-tiled becomes Alt+Alt+arrows, so give it its own keys.
+        '';
+      };
+      directions = lib.mkOption {
+        type = lib.types.addCheck (lib.types.listOf lib.types.nonEmptyStr) (l: builtins.length l == 4);
+        default = ["Left" "Right" "Up" "Down"];
+        example = ["h" "l" "k" "j"];
+        description = ''
+          The keys for left, right, up and down that navigate, move, resize and
+          moveTiled put their modifiers on: the arrows, or H/L/K/J as in vim on
+          a keyboard without arrows.
         '';
       };
       navigate = comboOption "Mod" "Modifiers for the arrows that focus the nearest window (navigate).";

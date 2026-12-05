@@ -83,6 +83,8 @@ programs.infinite-desktop.keybinds = {
 
 With `modifier = "Alt"`, `moveTiled = "Mod+Alt"` becomes Alt+Alt+arrows: give it other keys, such as `"Super+Alt"`.
 
+On a keyboard without arrows, `keybinds.directions` replaces them, in the order left, right, up, down: `directions = ["h" "l" "k" "j"];` as in vim.
+
 With Hyprland, add `compositor = "hyprland";`: the module then writes `~/.config/hypr/infinite-desktop.lua` (the daemon at start and the keys), which you load from your `hyprland.lua`:
 
 ```lua
