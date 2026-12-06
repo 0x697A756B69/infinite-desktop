@@ -141,15 +141,19 @@ fn to_canvas(
         .collect();
     conn.restore_sizes(&sizes)?;
     conn.send(&moves)?;
-    if new.is_empty() {
-        return Ok(());
-    }
     let mut windows = conn.windows()?; // their floating sizes
-    windows.retain(|w| w.workspace == workspace);
-    let (new, others): (Vec<Window>, Vec<Window>) = windows
+    windows.retain(|w| w.workspace == workspace && w.floating && !w.minimized);
+    let (new, kept): (Vec<Window>, Vec<Window>) = windows
         .into_iter()
         .partition(|w| new.iter().any(|n| n.id == w.id));
     let center = conn.screen()?.center();
+    // one may have come back under another
+    conn.send(&logic::uncover(&kept, center, gap, &mut clock_rng()))?;
+    if new.is_empty() {
+        return Ok(());
+    }
+    let mut others = conn.windows()?;
+    others.retain(|w| w.workspace == workspace && !new.iter().any(|n| n.id == w.id));
     conn.send(&logic::place_new(
         &new,
         &others,

@@ -426,6 +426,33 @@ fn place(
         .collect()
 }
 
+/// Puts each of `windows` that another covers by more than half on a
+/// `free_spot` among the rest: hidden that way, it would be lost on the canvas.
+pub fn uncover(windows: &[Window], center: (i32, i32), gap: i32, rng: &mut Rng) -> Vec<Action> {
+    let mut placed: Vec<[i32; 4]> = windows.iter().map(|w| [w.x, w.y, w.w, w.h]).collect();
+    let mut actions = Vec::new();
+    for (i, w) in windows.iter().enumerate() {
+        let [x, y, ..] = placed[i];
+        let covered = |&[px, py, pw, ph]: &[i32; 4]| {
+            let dx = (x + w.w).min(px + pw) - x.max(px);
+            let dy = (y + w.h).min(py + ph) - y.max(py);
+            2 * i64::from(dx.max(0)) * i64::from(dy.max(0)) > i64::from(w.w) * i64::from(w.h)
+        };
+        let mut rest = placed.clone();
+        rest.remove(i);
+        if rest.iter().any(covered) {
+            let (x, y) = free_spot(w, &rest, center, gap, rng);
+            placed[i] = [x, y, w.w, w.h];
+            actions.push(Action::MoveTo {
+                window: w.id.clone(),
+                x,
+                y,
+            });
+        }
+    }
+    actions
+}
+
 /// xorshift64: random enough for a layout, without a dependency.
 pub struct Rng(u64);
 
@@ -576,7 +603,7 @@ pub struct Column {
 }
 
 /// The canvas of `workspace` as columns, left to right: a window joins the
-/// column before it when their bands overlap by more than half the narrower,
+/// column before it when their bands overlap by more than half the wider,
 /// and goes under the others in it. A column is as wide as its widest window.
 pub fn canvas_columns(windows: &[Window], workspace: &str, tiling_width: i32) -> Vec<Column> {
     let mut shown: Vec<&Window> = windows
@@ -588,7 +615,7 @@ pub fn canvas_columns(windows: &[Window], workspace: &str, tiling_width: i32) ->
     for w in shown {
         let (left, right) = (w.x, w.x + w.w);
         match bands.last_mut() {
-            Some((l, r, column)) if 2 * (right.min(*r) - left.max(*l)) > w.w.min(*r - *l) => {
+            Some((l, r, column)) if 2 * (right.min(*r) - left.max(*l)) > w.w.max(*r - *l) => {
                 (*l, *r) = ((*l).min(left), (*r).max(right));
                 column.push(w);
             }
@@ -1343,6 +1370,26 @@ mod tests {
     }
 
     #[test]
+    fn uncover_moves_only_windows_mostly_covered() {
+        let windows = [
+            win("a", 0, 0, 800, 600),
+            win("hidden", 100, 100, 400, 300), // all under a
+            win("half", 700, 0, 200, 600),     // 100 of 200 px under a
+            win("b", 2000, 0, 800, 600),
+            win("twin", 2000, 0, 800, 600), // b's spot exactly
+        ];
+        let actions = uncover(&windows, (1280, 720), 30, &mut Rng::new(5));
+        let moved: Vec<&str> = actions
+            .iter()
+            .map(|a| match a {
+                Action::MoveTo { window, .. } => window.as_str(),
+                _ => panic!("{a:?}"),
+            })
+            .collect();
+        assert_eq!(moved, ["hidden", "b"], "one of two twins is enough");
+    }
+
+    #[test]
     fn arrivals_only_tiled_toplevels_on_a_canvas() {
         let on = |id: &str, workspace: &str, floating: bool| Window {
             id: id.into(),
@@ -1511,6 +1558,20 @@ mod tests {
             canvas_columns(&windows, "1", 2540).len(),
             1,
             "600 px of 1000"
+        );
+    }
+
+    #[test]
+    fn canvas_columns_keep_apart_what_a_wide_window_spans() {
+        let windows = [
+            on_canvas("wide", 0, 0, 2400),
+            on_canvas("a", 100, 700, 800),
+            on_canvas("b", 1300, 700, 800),
+        ];
+        assert_eq!(
+            canvas_columns(&windows, "1", 2540).len(),
+            3,
+            "800 px of 2400"
         );
     }
 
