@@ -142,7 +142,7 @@ Everything is optional. `~/.config/infinite-desktop/config.json` (or under `$XDG
 - `speed`: pan speed, used when the daemon gets no argument. Default `1.0`.
 - `step`: pixels per `move` or `resize`. Default `90`.
 - `gap`: smallest space between windows laid out by `spread`, `toggle` and new windows on a canvas, from 0 to 1000; each window gets up to twice that. Default `30`.
-- `pan`: keys held together to pan, among `super`, `alt`, `ctrl` and `shift`. It needs at least one key besides `super`, since Super alone is the drag; `[]` turns the pan off. Default `["super", "alt"]`.
+- `pan`: keys held together to pan (let go while moving, the canvas glides on and slows down), among `super`, `alt`, `ctrl` and `shift`. It needs at least one key besides `super`, since Super alone is the drag; `[]` turns the pan off. Default `["super", "alt"]`.
 
 An unknown key or a bad value is reported with the file name, and the command stops.
 

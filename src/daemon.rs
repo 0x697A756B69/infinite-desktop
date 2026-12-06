@@ -234,6 +234,7 @@ fn gesture(
     let (mut pan, mut raw, mut wheel) = ([0.0; 2], [0; 2], 0);
     let mut dragged = None;
     let mut camera = logic::Camera::default();
+    let (mut glide, mut panning) = (logic::Inertia::default(), false);
     let mut edge = logic::EdgeScroll::default();
     let mut zoom: Option<Zoom> = None;
     let (mut ahead, mut tried) = (None::<Ahead>, false); // one try per zoom
@@ -243,7 +244,8 @@ fn gesture(
     let frame = c.frame()?;
     let (mut last, mut next) = (Instant::now(), Instant::now() + frame);
     let mut grabbed = false;
-    while mods.active() || camera.moving() || zoom.is_some() {
+    // one frame more once the pan is let go: the glide starts there
+    while mods.active() || camera.moving() || zoom.is_some() || glide.moving() || panning {
         // a button already down when the pan starts would never come up for the compositor
         let want = auto || walking || mods.pan() && (grabbed || !mods.btn);
         if want != grabbed {
@@ -288,6 +290,19 @@ fn gesture(
         next = (next + frame).max(Instant::now());
         let dt = (Instant::now() - last).min(MAX_FRAME);
         last = Instant::now();
+        // the pan let go glides on, unzoomed only
+        if mods.pan() && zoom.is_none() {
+            glide.track(pan, dt.as_secs_f64());
+        } else if panning {
+            glide.release();
+        } else if mods.active() {
+            glide.stop(); // a drag starts
+        }
+        panning = mods.pan() && zoom.is_none();
+        if glide.moving() {
+            let step = glide.step(dt.as_secs_f64());
+            pan = [pan[0] + step[0], pan[1] + step[1]];
+        }
         let moved = std::mem::take(&mut motion);
         idle = if moved == [0.0; 2] {
             idle + dt.as_secs_f64()
@@ -299,7 +314,7 @@ fn gesture(
             c.animate(Animation::Moves, false)?;
             still = true;
         }
-        let actions = if mods.pan() || camera.moving() || zoom.is_some() {
+        let actions = if mods.pan() || camera.moving() || zoom.is_some() || glide.moving() {
             dragged = None;
             edge = logic::EdgeScroll::default();
             stick = logic::EdgeStick::default();

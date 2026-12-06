@@ -866,6 +866,70 @@ impl Camera {
     }
 }
 
+/// Seconds of pan, before the release, its speed is measured over.
+const INERTIA_SAMPLE: f64 = 0.08;
+/// Px/s: a slower release stops dead, and the glide ends below `INERTIA_END`.
+const INERTIA_START: f64 = 250.0;
+const INERTIA_END: f64 = 20.0;
+const INERTIA_MAX: f64 = 5000.0;
+/// Per second: the glide slows down exponentially, over about a second.
+const INERTIA_FRICTION: f64 = 4.0;
+
+/// The pan glides on once let go, at the speed of its last moments, and slows
+/// down: the idea of hyprland-infinite-canvas, in canvas pixels.
+#[derive(Default)]
+pub struct Inertia {
+    recent: Vec<(f64, f64, [f64; 2])>, // age and length in seconds, motion, per frame
+    speed: [f64; 2],                   // px/s of the glide
+}
+
+impl Inertia {
+    /// A frame of pan: `input` moved over `dt` seconds. Stops a glide.
+    pub fn track(&mut self, input: [f64; 2], dt: f64) {
+        self.speed = [0.0; 2];
+        for r in &mut self.recent {
+            r.0 += dt;
+        }
+        self.recent.retain(|r| r.0 < INERTIA_SAMPLE);
+        self.recent.push((0.0, dt, input));
+    }
+
+    /// The pan let go: glides, if it went fast enough.
+    pub fn release(&mut self) {
+        let time: f64 = self.recent.iter().map(|r| r.1).sum();
+        let moved = self
+            .recent
+            .drain(..)
+            .fold([0.0; 2], |m, r| [m[0] + r.2[0], m[1] + r.2[1]]);
+        let speed = moved.map(|m| m / time.max(f64::EPSILON));
+        let norm = speed[0].hypot(speed[1]);
+        if norm >= INERTIA_START {
+            self.speed = speed.map(|s| s * (INERTIA_MAX / norm).min(1.0));
+        }
+    }
+
+    /// A frame of glide, `dt` seconds: the move, exactly what the slowing
+    /// speed covers meanwhile, whatever the frame rate.
+    pub fn step(&mut self, dt: f64) -> [f64; 2] {
+        let kept = (-INERTIA_FRICTION * dt).exp();
+        let moved = self.speed.map(|s| s * (1.0 - kept) / INERTIA_FRICTION);
+        self.speed = self.speed.map(|s| s * kept);
+        if self.speed[0].hypot(self.speed[1]) < INERTIA_END {
+            self.speed = [0.0; 2];
+        }
+        moved
+    }
+
+    /// Stops a glide.
+    pub fn stop(&mut self) {
+        self.speed = [0.0; 2];
+    }
+
+    pub fn moving(&self) -> bool {
+        self.speed != [0.0; 2]
+    }
+}
+
 fn center(w: &Window) -> (i32, i32) {
     (w.x + w.w / 2, w.y + w.h / 2)
 }
@@ -1252,6 +1316,61 @@ mod tests {
         assert!(cam.moving());
         assert_eq!(cam.step([0.0; 2]), (300, 120));
         assert!(!cam.moving());
+    }
+
+    /// Pans at `speed` px/s for half a second, in 60 Hz frames, then lets go.
+    fn released_at(speed: f64) -> Inertia {
+        let mut inertia = Inertia::default();
+        for _ in 0..30 {
+            inertia.track([speed / 60.0, 0.0], 1.0 / 60.0);
+        }
+        inertia.release();
+        inertia
+    }
+
+    /// How far the glide goes, frame after frame, till it stops.
+    fn glide(inertia: &mut Inertia) -> f64 {
+        let mut x = 0.0;
+        while inertia.moving() {
+            x += inertia.step(1.0 / 60.0)[0];
+        }
+        x
+    }
+
+    #[test]
+    fn inertia_glides_on_at_the_speed_of_the_release() {
+        let mut inertia = released_at(1000.0);
+        assert!(inertia.moving());
+        let x = glide(&mut inertia);
+        // speed / friction, less the tail cut at the minimum speed
+        assert!((240.0..=250.0).contains(&x), "{x}");
+    }
+
+    #[test]
+    fn inertia_stops_dead_after_a_slow_release() {
+        assert!(!released_at(200.0).moving());
+    }
+
+    #[test]
+    fn inertia_caps_the_speed() {
+        let x = glide(&mut released_at(50_000.0));
+        assert!((1240.0..=1250.0).contains(&x), "{x}");
+    }
+
+    #[test]
+    fn inertia_forgets_motion_older_than_the_sample() {
+        let mut inertia = released_at(1000.0);
+        glide(&mut inertia);
+        inertia.track([0.0; 2], 0.1); // held still before letting go
+        inertia.release();
+        assert!(!inertia.moving());
+    }
+
+    #[test]
+    fn inertia_stops_when_the_pan_starts_again() {
+        let mut inertia = released_at(1000.0);
+        inertia.track([1.0, 0.0], 1.0 / 60.0);
+        assert!(!inertia.moving());
     }
 
     /// (x, y, w, h) of each window once spread, in the order of `windows`.
