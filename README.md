@@ -11,7 +11,7 @@ A small daemon watches your keyboards and mice and moves the floating windows of
 - **Super+Alt + mouse**: pan the whole canvas. The canvas follows the mouse pixel for pixel and stops when it stops. While panning, the mouse belongs to the daemon, so the compositor sees no clicks or motion. Fullscreen and maximized windows stay put.
 - **Super+Alt + wheel**: zoom out to see more of the canvas: the first notch fits every window on screen, each further notch goes a step further or closer, down to 1/16. Each window is shown as a snapshot, scaled by the compositor around the screen center, over your wallpaper (the real windows hide meanwhile); panning still works, faster the further out you are. Letting go of the keys zooms back in where you panned to.
 - **New windows on a canvas**: when every window of a workspace floats, an app that opens there tiled is floated onto a free spot of the canvas, and the canvas glides to bring it to the middle of the screen. Dialogs and fullscreen windows are left alone.
-- **Super+click drag**: the compositor moves the window. Pushed against a screen edge, it makes the canvas scroll the other way on its own while it stays there, slowly at first, then faster.
+- **Super+click drag**: the compositor moves the window. Pushed against a screen edge, it makes the canvas scroll the other way on its own while it stays there, slowly at first, then faster. Dropped within 40 pixels of another floating window beside it, it snaps `gap` pixels from it, and lines up with its nearest parallel edge when that is within 12 pixels.
 
 The rest are one-shot commands, meant to be bound to keys:
 
@@ -141,7 +141,7 @@ Everything is optional. `~/.config/infinite-desktop/config.json` (or under `$XDG
 
 - `speed`: pan speed, used when the daemon gets no argument. Default `1.0`.
 - `step`: pixels per `move` or `resize`. Default `90`.
-- `gap`: smallest space between windows laid out by `spread`, `toggle` and new windows on a canvas, from 0 to 1000; each window gets up to twice that. Default `30`.
+- `gap`: smallest space between windows laid out by `spread`, `toggle` and new windows on a canvas, and kept by a window dropped near another, from 0 to 1000; each window gets up to twice that. Default `30`.
 - `pan`: keys held together to pan (let go while moving, the canvas glides on and slows down), among `super`, `alt`, `ctrl` and `shift`. It needs at least one key besides `super`, since Super alone is the drag; `[]` turns the pan off. Default `["super", "alt"]`.
 
 An unknown key or a bad value is reported with the file name, and the command stops.

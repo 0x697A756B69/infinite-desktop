@@ -151,7 +151,7 @@ pub fn run(speed: f64, pan: &[Modifier], gap: i32) -> io::Result<()> {
             }
             Err(_) => return Err(io::Error::other("input scanner stopped")),
         }
-        if let Err(e) = gesture(&rx, &mut mods, &mice, &mut clicker, speed, &mut track) {
+        if let Err(e) = gesture(&rx, &mut mods, &mice, &mut clicker, speed, gap, &mut track) {
             crate::log::error(&format!("{e}"));
             restore();
         }
@@ -213,6 +213,7 @@ fn gesture(
     mice: &Mice,
     clicker: &mut Option<input::Clicker>,
     speed: f64,
+    gap: i32,
     track: &mut Option<String>,
 ) -> io::Result<()> {
     let c = &mut *compositor::open()?;
@@ -233,6 +234,7 @@ fn gesture(
     let mut idle = 0.0; // how long it rested, in seconds
     let (mut pan, mut raw, mut wheel) = ([0.0; 2], [0; 2], 0);
     let mut dragged = None;
+    let mut dropped = None; // the floating window dragged last: it snaps to a neighbour
     let mut camera = logic::Camera::default();
     let (mut glide, mut panning) = (logic::Inertia::default(), false);
     let mut edge = logic::EdgeScroll::default();
@@ -315,7 +317,7 @@ fn gesture(
             still = true;
         }
         let actions = if mods.pan() || camera.moving() || zoom.is_some() || glide.moving() {
-            dragged = None;
+            (dragged, dropped) = (None, None);
             edge = logic::EdgeScroll::default();
             stick = logic::EdgeStick::default();
             if auto && !mods.btn {
@@ -455,6 +457,7 @@ fn gesture(
             }
             match focused {
                 Some(w) if Some(&w.id) == dragged.as_ref() => {
+                    dropped = w.floating.then(|| w.id.clone());
                     let screen = c.screen()?;
                     let (dx, dy) = edge.step(&w, screen, raw, dt.as_secs_f64());
                     // the view made ahead, while the drag goes on: it shows at
@@ -501,6 +504,13 @@ fn gesture(
     }
     if still {
         c.animate(Animation::Moves, true)?;
+    }
+    if let Some(id) = dropped {
+        let windows = c.windows()?;
+        let w = windows.iter().find(|w| w.id == id);
+        c.send(&Vec::from_iter(
+            w.and_then(|w| logic::magnet(w, &windows, gap)),
+        ))?;
     }
     Ok(())
 }

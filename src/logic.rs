@@ -707,6 +707,64 @@ impl Glide {
     }
 }
 
+/// How far a dropped window goes, at most, to snap to a neighbour.
+const MAGNET: i32 = 40;
+/// How far apart two parallel edges of neighbours may be, at most, to align.
+const ALIGN: i32 = 12;
+
+/// Snaps `w`, just dropped, `gap` away from the nearest floating window of
+/// its workspace facing it within `MAGNET` pixels, each axis apart; then, on
+/// the other axis, when it did not snap there, aligns it with that neighbour's
+/// nearest parallel edge within `ALIGN` pixels.
+pub fn magnet(w: &Window, others: &[Window], gap: i32) -> Option<Action> {
+    let near = |o: &&Window| {
+        o.id != w.id && o.floating && o.workspace == w.workspace && !o.fullscreen && !o.minimized
+    };
+    let nearest = |moves: &mut dyn Iterator<Item = (i32, usize)>, reach: i32| {
+        moves
+            .filter(|(d, _)| d.abs() <= reach)
+            .min_by_key(|(d, _)| d.abs())
+    };
+    // (start, size) of a window on each axis
+    let span = |o: &Window, axis: usize| if axis == 0 { (o.x, o.w) } else { (o.y, o.h) };
+    let snap = |axis: usize| {
+        let (ws, wl) = span(w, axis);
+        let (cs, cl) = span(w, 1 - axis);
+        let mut moves = others
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| near(o))
+            .filter_map(|(i, o)| {
+                let (os, ol) = span(o, axis);
+                let (ps, pl) = span(o, 1 - axis);
+                // side by side on that axis: they share a row
+                (ps < cs + cl && cs < ps + pl).then(|| {
+                    // before it, or after it: the side its middle is on
+                    if ws + wl / 2 < os + ol / 2 {
+                        (os - gap - wl - ws, i)
+                    } else {
+                        (os + ol + gap - ws, i)
+                    }
+                })
+            });
+        nearest(&mut moves, MAGNET)
+    };
+    let align = |axis: usize, i: usize| {
+        let (ws, wl) = span(w, axis);
+        let (os, ol) = span(&others[i], axis);
+        let mut moves = [(os - ws, i), (os + ol - ws - wl, i)].into_iter();
+        nearest(&mut moves, ALIGN).map_or(0, |(d, _)| d)
+    };
+    let (x, y) = (snap(0), snap(1));
+    let dx = x.map_or_else(|| y.map_or(0, |(_, i)| align(0, i)), |(d, _)| d);
+    let dy = y.map_or_else(|| x.map_or(0, |(_, i)| align(1, i)), |(d, _)| d);
+    (dx != 0 || dy != 0).then(|| Action::MoveBy {
+        window: w.id.clone(),
+        dx,
+        dy,
+    })
+}
+
 /// How far to shift the other windows while `dragged` is pushed against a screen edge.
 pub fn edge_push(dragged: &Window, screen: Screen, mdx: i32, mdy: i32) -> (i32, i32) {
     let push = |start: i32, size: i32, screen_start: i32, screen_size: i32, m: i32| {
@@ -1002,6 +1060,59 @@ mod tests {
             workspace: "1".into(),
             ..Window::default()
         }
+    }
+
+    fn magnet_moves(w: &Window, o: &Window) -> Option<(i32, i32)> {
+        magnet(w, std::slice::from_ref(o), 30).map(|a| match a {
+            Action::MoveBy { dx, dy, .. } => (dx, dy),
+            other => panic!("{other:?}"),
+        })
+    }
+
+    #[test]
+    fn magnet_keeps_the_gap_to_a_near_neighbour() {
+        let o = win("o", 0, 0, 400, 300);
+        // 45 px away on the right, tops 50 px apart: too far to align
+        assert_eq!(
+            magnet_moves(&win("a", 445, 50, 200, 200), &o),
+            Some((-15, 0))
+        );
+        // overlapping it by 10 px on its left
+        assert_eq!(
+            magnet_moves(&win("a", -190, 50, 200, 200), &o),
+            Some((-40, 0))
+        );
+    }
+
+    #[test]
+    fn magnet_aligns_the_edges_with_the_neighbour() {
+        let o = win("o", 0, 0, 400, 300);
+        // below it, the left edges 8 px apart
+        assert_eq!(
+            magnet_moves(&win("a", 8, 320, 200, 200), &o),
+            Some((-8, 10))
+        );
+        // the bottoms 5 px apart
+        assert_eq!(
+            magnet_moves(&win("a", 420, 105, 200, 200), &o),
+            Some((10, -5))
+        );
+    }
+
+    #[test]
+    fn magnet_leaves_far_or_unrelated_windows() {
+        let o = win("o", 0, 0, 400, 300);
+        assert_eq!(magnet_moves(&win("a", 500, 0, 200, 200), &o), None);
+        // close on x, but beside it on no row
+        assert_eq!(magnet_moves(&win("a", 430, 400, 200, 200), &o), None);
+        // already in place
+        assert_eq!(magnet_moves(&win("a", 430, 0, 200, 200), &o), None);
+        let mut tiled = o.clone();
+        tiled.floating = false;
+        assert_eq!(magnet_moves(&win("a", 440, 0, 200, 200), &tiled), None);
+        let mut away = o;
+        away.workspace = "2".into();
+        assert_eq!(magnet_moves(&win("a", 440, 0, 200, 200), &away), None);
     }
 
     #[test]
