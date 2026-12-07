@@ -779,6 +779,168 @@ pub fn magnet(w: &Window, others: &[Window], gap: i32) -> Option<Action> {
     })
 }
 
+/// How fast a window pushed aside by a drag closes in on its spot, per second.
+const ROOM_SPEED: f64 = 18.0;
+
+/// A floating window moved aside by the drag.
+struct Pushed {
+    home: (i32, i32),    // where it was before
+    side: Option<usize>, // the way out: left, right, up, down; none on its way home
+    at: (f64, f64),      // where it is, easing
+    sent: (i32, i32),    // where the compositor has it
+    target: (i32, i32),  // where it heads
+}
+
+/// Moves aside, while a floating window is dragged, the floating windows its
+/// path covers, `gap` away from it, the shortest way out; each pushes in
+/// turn, the same way, those its new spot covers, like a queue. Each goes
+/// back home once it is free again, and stays where it is at the drop.
+#[derive(Default)]
+pub struct Room {
+    pushed: BTreeMap<String, Pushed>,
+}
+
+/// (x, y, w, h) of a window.
+type Rect = (i32, i32, i32, i32);
+
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+/// Where a window of `size` at `home` goes, `gap` out of `by` on `side`:
+/// left, right, up, down.
+fn out_of(by: Rect, side: usize, home: (i32, i32), size: (i32, i32), gap: i32) -> (i32, i32) {
+    match side {
+        0 => (by.0 - gap - size.0, home.1),
+        1 => (by.0 + by.2 + gap, home.1),
+        2 => (home.0, by.1 - gap - size.1),
+        _ => (home.0, by.1 + by.3 + gap),
+    }
+}
+
+impl Room {
+    /// The moves of one frame of `dt` seconds, `dragged` now where it is.
+    pub fn step(&mut self, dragged: &Window, windows: &[Window], gap: i32, dt: f64) -> Vec<Action> {
+        let d = (dragged.x, dragged.y, dragged.w, dragged.h);
+        let ease = 1.0 - (-ROOM_SPEED * dt).exp();
+        let others: Vec<&Window> = (windows.iter())
+            .filter(|o| {
+                o.id != dragged.id
+                    && o.floating
+                    && o.workspace == dragged.workspace
+                    && !o.fullscreen
+                    && !o.minimized
+            })
+            .collect();
+        let homes: Vec<(i32, i32)> = (others.iter())
+            .map(|o| self.pushed.get(&o.id).map_or((o.x, o.y), |p| p.home))
+            .collect();
+        let size = |i: usize| (others[i].w, others[i].h);
+        let at_home = |i: usize| (homes[i].0, homes[i].1, others[i].w, others[i].h);
+        // (side, spot) of each window pushed this frame
+        let mut out: Vec<Option<(usize, (i32, i32))>> = vec![None; others.len()];
+        // those the dragged window covers: the side taken holds, no jumping across
+        for i in 0..others.len() {
+            if overlap(d, at_home(i)) {
+                let before = self.pushed.get(&others[i].id).and_then(|p| p.side);
+                let side = before.unwrap_or_else(|| {
+                    (0..4)
+                        .min_by_key(|&s| {
+                            let to = out_of(d, s, homes[i], size(i), gap);
+                            (to.0 - homes[i].0).abs() + (to.1 - homes[i].1).abs()
+                        })
+                        .unwrap_or(0)
+                });
+                out[i] = Some((side, out_of(d, side, homes[i], size(i), gap)));
+            }
+        }
+        // then those a pushed one covers, the same way, down the queue
+        let mut moved = true;
+        while moved {
+            moved = false;
+            for i in 0..others.len() {
+                if out[i].is_some() {
+                    continue;
+                }
+                let by = (0..others.len()).find_map(|j| {
+                    let (side, to) = out[j]?;
+                    let r = (to.0, to.1, others[j].w, others[j].h);
+                    overlap(r, at_home(i)).then_some((side, r))
+                });
+                if let Some((side, r)) = by {
+                    out[i] = Some((side, out_of(r, side, homes[i], size(i), gap)));
+                    moved = true;
+                }
+            }
+        }
+        let mut actions = Vec::new();
+        for (i, o) in others.iter().enumerate() {
+            let home = homes[i];
+            if out[i].is_none() && !self.pushed.contains_key(&o.id) {
+                continue;
+            }
+            let p = self.pushed.entry(o.id.clone()).or_insert(Pushed {
+                home,
+                side: None,
+                at: (f64::from(o.x), f64::from(o.y)),
+                sent: (o.x, o.y),
+                target: home,
+            });
+            p.side = out[i].map(|(side, _)| side);
+            p.target = out[i].map_or(home, |(_, to)| to);
+            let close = |a: f64, b: i32| {
+                let b = f64::from(b);
+                if (b - a).abs() < 0.5 {
+                    b
+                } else {
+                    a + (b - a) * ease
+                }
+            };
+            p.at = (close(p.at.0, p.target.0), close(p.at.1, p.target.1));
+            #[allow(clippy::cast_possible_truncation)] // on screen
+            let now = (p.at.0.round() as i32, p.at.1.round() as i32);
+            if now != p.sent {
+                actions.push(Action::MoveBy {
+                    window: o.id.clone(),
+                    dx: now.0 - p.sent.0,
+                    dy: now.1 - p.sent.1,
+                });
+                p.sent = now;
+            }
+        }
+        self.pushed
+            .retain(|_, p| p.side.is_some() || p.sent != p.home);
+        actions
+    }
+
+    /// Some window still on its way.
+    pub fn moving(&self) -> bool {
+        self.pushed.values().any(|p| p.sent != p.target)
+    }
+
+    /// The view moved by (`dx`, `dy`), these windows with it.
+    pub fn shift(&mut self, dx: i32, dy: i32) {
+        let by = |(x, y): (i32, i32)| (x + dx, y + dy);
+        for p in self.pushed.values_mut() {
+            (p.home, p.sent, p.target) = (by(p.home), by(p.sent), by(p.target));
+            p.at = (p.at.0 + f64::from(dx), p.at.1 + f64::from(dy));
+        }
+    }
+
+    /// The drag over: each window still on its way goes to its spot at once.
+    pub fn finish(self) -> Vec<Action> {
+        self.pushed
+            .into_iter()
+            .filter(|(_, p)| p.sent != p.target)
+            .map(|(id, p)| Action::MoveBy {
+                window: id,
+                dx: p.target.0 - p.sent.0,
+                dy: p.target.1 - p.sent.1,
+            })
+            .collect()
+    }
+}
+
 /// How far to shift the other windows while `dragged` is pushed against a screen edge.
 pub fn edge_push(dragged: &Window, screen: Screen, mdx: i32, mdy: i32) -> (i32, i32) {
     let push = |start: i32, size: i32, screen_start: i32, screen_size: i32, m: i32| {
@@ -1126,6 +1288,107 @@ mod tests {
             magnet_moves(&win("a", 440, 60, 200, 200), &o),
             Some((-10, 0))
         );
+    }
+
+    /// Runs `room` till its windows rest, `windows` kept where the moves put
+    /// them; the total move of each, by id.
+    fn room_settle(room: &mut Room, d: &Window, windows: &mut [Window]) -> Vec<(String, i32, i32)> {
+        let mut total: Vec<(String, i32, i32)> = Vec::new();
+        for _ in 0..200 {
+            for a in room.step(d, windows, 10, 1.0 / 60.0) {
+                let Action::MoveBy { window, dx, dy } = a else {
+                    panic!()
+                };
+                let o = windows.iter_mut().find(|o| o.id == window).unwrap();
+                (o.x, o.y) = (o.x + dx, o.y + dy);
+                match total.iter_mut().find(|t| t.0 == window) {
+                    Some(t) => (t.1, t.2) = (t.1 + dx, t.2 + dy),
+                    None => total.push((window, dx, dy)),
+                }
+            }
+            if !room.moving() {
+                break;
+            }
+        }
+        total.retain(|t| (t.1, t.2) != (0, 0));
+        total
+    }
+
+    #[test]
+    fn room_moves_a_covered_window_aside_then_home() {
+        let mut room = Room::default();
+        let mut ws = vec![win("o", 0, 0, 400, 300), win("far", 2000, 0, 100, 100)];
+        // 150 px into its right side: out the left, gap away
+        let d = win("d", 250, 50, 200, 200);
+        assert_eq!(
+            room_settle(&mut room, &d, &mut ws),
+            vec![("o".into(), -160, 0)]
+        );
+        // further in, the same side holds: further out
+        let d = win("d", 100, 50, 200, 200);
+        assert_eq!(
+            room_settle(&mut room, &d, &mut ws),
+            vec![("o".into(), -150, 0)]
+        );
+        // gone: back home
+        let d = win("d", 1000, 50, 200, 200);
+        assert_eq!(
+            room_settle(&mut room, &d, &mut ws),
+            vec![("o".into(), 310, 0)]
+        );
+        assert_eq!((ws[0].x, ws[0].y), (0, 0));
+        assert!(room.finish().is_empty());
+    }
+
+    #[test]
+    fn room_pushes_down_the_queue_the_same_way() {
+        let mut room = Room::default();
+        let mut ws = vec![
+            win("o", 0, 0, 400, 300),
+            win("q", 450, 0, 200, 300),
+            win("far", 2000, 0, 100, 100),
+        ];
+        // 50 px into o's left: o out the right, q in its way pushed right too
+        let d = win("d", -150, 50, 200, 200);
+        assert_eq!(
+            room_settle(&mut room, &d, &mut ws),
+            vec![("o".into(), 60, 0), ("q".into(), 20, 0)]
+        );
+        // gone: both back home
+        let d = win("d", -1000, 50, 200, 200);
+        room_settle(&mut room, &d, &mut ws);
+        assert_eq!((ws[0].x, ws[1].x), (0, 450));
+    }
+
+    #[test]
+    fn room_follows_the_view_and_leaves_the_rest() {
+        let mut room = Room::default();
+        let mut ws = vec![win("o", 0, 0, 400, 300)];
+        let d = win("d", 100, 250, 200, 200);
+        // out the top, the shorter way
+        assert_eq!(
+            room_settle(&mut room, &d, &mut ws),
+            vec![("o".into(), 0, -60)]
+        );
+        // the view moves, home with it
+        room.shift(-50, 0);
+        ws[0].x -= 50;
+        let d = win("d", 1000, 250, 200, 200);
+        room_settle(&mut room, &d, &mut ws);
+        assert_eq!((ws[0].x, ws[0].y), (-50, 0));
+        // the drop mid-way: straight to the spot
+        let d = win("d", 0, 250, 200, 200);
+        let moved: Vec<Action> = room
+            .step(&d, &ws, 10, 1.0 / 60.0)
+            .into_iter()
+            .chain(room.finish())
+            .collect();
+        let sum = moved.iter().fold((0, 0), |s, a| match a {
+            Action::MoveBy { dx, dy, .. } => (s.0 + dx, s.1 + dy),
+            _ => s,
+        });
+        // out the top, from home (-50, 0)
+        assert_eq!(sum, (0, -60));
     }
 
     #[test]

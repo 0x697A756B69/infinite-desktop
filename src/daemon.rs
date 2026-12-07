@@ -235,6 +235,7 @@ fn gesture(
     let (mut pan, mut raw, mut wheel) = ([0.0; 2], [0; 2], 0);
     let mut dragged = None;
     let mut dropped = None; // the floating window dragged last: it snaps to a neighbour
+    let mut room = logic::Room::default(); // the windows moved out of the drag's way
     let mut camera = logic::Camera::default();
     let (mut glide, mut panning) = (logic::Inertia::default(), false);
     let mut edge = logic::EdgeScroll::default();
@@ -318,6 +319,7 @@ fn gesture(
         }
         let actions = if mods.pan() || camera.moving() || zoom.is_some() || glide.moving() {
             (dragged, dropped) = (None, None);
+            room = logic::Room::default();
             edge = logic::EdgeScroll::default();
             stick = logic::EdgeStick::default();
             if auto && !mods.btn {
@@ -433,6 +435,7 @@ fn gesture(
                         }
                     }
                     z.hold(mods.btn);
+                    z.make_room(gap, dt.as_secs_f64());
                     z.overlay.frame(z.scale, dx, dy)?;
                     z.moved = (z.moved.0 + dx, z.moved.1 + dy);
                     if let Some(i) = z.held {
@@ -448,7 +451,7 @@ fn gesture(
                     Vec::new()
                 }
             }
-        } else if raw == [0, 0] && !edge.active() {
+        } else if raw == [0, 0] && !edge.active() && !room.moving() {
             Vec::new() // dragging, but the mouse did not move
         } else {
             let focused = logged(c.focused_window())?.flatten();
@@ -485,11 +488,29 @@ fn gesture(
                             last = Instant::now(); // the capture is no step of the zoom
                             Vec::new()
                         }
-                        None => shift(c, None, Some(&w.id), dx, dy)?,
+                        None => {
+                            let mut moves = shift(c, None, Some(&w.id), dx, dy)?;
+                            room.shift(dx, dy);
+                            if w.floating {
+                                let mut windows = c.windows()?;
+                                // as they are once the shift is through
+                                for o in windows.iter_mut().filter(|o| {
+                                    o.floating
+                                        && !o.fullscreen
+                                        && o.workspace == w.workspace
+                                        && o.id != w.id
+                                }) {
+                                    (o.x, o.y) = (o.x + dx, o.y + dy);
+                                }
+                                moves.extend(room.step(&w, &windows, gap, dt.as_secs_f64()));
+                            }
+                            moves
+                        }
                     }
                 }
                 _ => {
                     dragged = None; // focus moved: the next frame drags the new window
+                    room = logic::Room::default();
                     edge = logic::EdgeScroll::default();
                     stick = logic::EdgeStick::default();
                     Vec::new()
@@ -505,6 +526,7 @@ fn gesture(
     if still {
         c.animate(Animation::Moves, true)?;
     }
+    c.send(&room.finish())?;
     if let Some(id) = dropped {
         let windows = c.windows()?;
         let w = windows.iter().find(|w| w.id == id);
@@ -535,6 +557,7 @@ struct Zoom {
     glide: (f64, f64),     // the speed of `anchor` heading for the middle
     kept: Vec<(i32, i32)>, // per hidden window, how much less the pan moved it
     down: bool,            // the button, at the last frame
+    room: logic::Room,     // the windows moved out of the held one's way
 }
 
 /// The floating windows of the active workspace, the focused one last, the
@@ -674,6 +697,7 @@ impl Ahead {
             slid: (0.0, 0.0),
             glide: (0.0, 0.0),
             down: true, // a button already down holds nothing
+            room: logic::Room::default(),
         }))
     }
 }
@@ -719,6 +743,51 @@ impl Zoom {
             self.overlay.hold(None);
         }
         self.down = down;
+    }
+
+    /// Moves aside the windows the held one covers, as unzoomed; let go,
+    /// those still on their way go to their spot at once. The real windows
+    /// follow when the view goes, through `kept`.
+    fn make_room(&mut self, gap: i32, dt: f64) {
+        // where the pan and the slide do not move them: only the drag and the room do
+        let (ox, oy) = (
+            self.slid.0 + f64::from(self.moved.0),
+            self.slid.1 + f64::from(self.moved.1),
+        );
+        let moves = match self.held {
+            None => std::mem::take(&mut self.room).finish(),
+            Some(held) => {
+                #[allow(clippy::cast_possible_truncation)] // on screen
+                let windows: Vec<Window> = (self.hidden.iter().enumerate())
+                    .filter_map(|(i, id)| {
+                        let [x, y, w, h] = self.overlay.rect(i)?;
+                        Some(Window {
+                            id: id.clone(),
+                            x: (x - ox).round() as i32,
+                            y: (y - oy).round() as i32,
+                            w: w.round() as i32,
+                            h: h.round() as i32,
+                            floating: true,
+                            ..Window::default()
+                        })
+                    })
+                    .collect();
+                let d = windows.iter().find(|w| w.id == self.hidden[held]);
+                match d {
+                    Some(d) => self.room.step(d, &windows, gap, dt),
+                    None => Vec::new(),
+                }
+            }
+        };
+        for a in moves {
+            let Action::MoveBy { window, dx, dy } = a else {
+                continue;
+            };
+            if let Some(i) = self.hidden.iter().position(|h| *h == window) {
+                self.overlay.move_window(i, f64::from(dx), f64::from(dy));
+                self.kept[i] = (self.kept[i].0 - dx, self.kept[i].1 - dy);
+            }
+        }
     }
 
     /// Holds window `id`, the button already down, the zoom going around it.

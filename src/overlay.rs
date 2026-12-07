@@ -64,7 +64,8 @@ pub struct Overlay {
     smaller: Option<Receiver<Vec<Levels>>>,
     /// Each thumbnail's full-size image, for the sharp ones.
     images: Arc<Vec<Image>>,
-    last: f64, // the scale of the last frame
+    last: f64,    // the scale of the last frame
+    nudged: bool, // a window moved on its own since the last frame
     sharp: Sharp,
     /// The window held by the mouse: it stays where it is while the rest moves.
     held: Option<usize>,
@@ -212,6 +213,7 @@ impl Overlay {
             smaller: None,
             images: Arc::default(),
             last: 1.0,
+            nudged: false,
             sharp: Sharp::None,
             held: None,
             conn,
@@ -534,6 +536,7 @@ impl Overlay {
 
     /// Moves `window` on the canvas, alone.
     pub fn move_window(&mut self, window: usize, dx: f64, dy: f64) {
+        self.nudged = true;
         for t in self.thumbs.iter_mut().filter(|t| t.window == window) {
             t.rect[0] += dx;
             t.rect[1] += dy;
@@ -591,7 +594,8 @@ impl Overlay {
     /// them: true when they are on screen, nothing else to draw. Any move
     /// goes back to the levels.
     fn rest(&mut self, scale: f64, dx: i32, dy: i32, center: (f64, f64)) -> io::Result<bool> {
-        let still = scale == self.last && dx == 0 && dy == 0 && scale < 1.0;
+        let nudged = std::mem::take(&mut self.nudged);
+        let still = scale == self.last && dx == 0 && dy == 0 && scale < 1.0 && !nudged;
         self.last = scale;
         if !still {
             if let Sharp::Shown(buffers) = std::mem::replace(&mut self.sharp, Sharp::None) {
