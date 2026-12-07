@@ -8,10 +8,10 @@ It is a Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodsco
 
 A small daemon watches your keyboards and mice and moves the floating windows of the active workspace:
 
-- **Super+Alt + mouse**: pan the whole canvas. The canvas follows the mouse pixel for pixel and stops when it stops. While panning, the mouse belongs to the daemon, so the compositor sees no clicks or motion. Fullscreen and maximized windows stay put.
-- **Super+Alt + wheel**: zoom out to see more of the canvas: the first notch fits every window on screen, each further notch goes a step further or closer, down to 1/16. Each window is shown as a snapshot, scaled by the compositor around the screen center, over your wallpaper (the real windows hide meanwhile); panning still works, faster the further out you are. Letting go of the keys zooms back in where you panned to.
+- **Super+Alt + mouse**: pan the whole canvas. The canvas follows the mouse pixel for pixel and stops when it stops; let go of the keys while the mouse still moves and it glides on, slowing down. While panning, the mouse belongs to the daemon, so the compositor sees no clicks or motion. Fullscreen and maximized windows stay put.
+- **Super+Alt + wheel**: zoom out to see more of the canvas: the first notch fits every window on screen, each further notch goes a step further or closer, down to 1/16. Each window is shown as a snapshot, scaled by the compositor around the screen center, over your wallpaper (the real windows hide meanwhile); panning still works, faster the further out you are. Press the mouse button on a snapshot to take that window along while the rest of the canvas pans, and let go to drop it there; the windows it covers move aside as on the canvas. Letting go of the keys zooms back in where you panned to.
 - **New windows on a canvas**: when every window of a workspace floats, an app that opens there tiled is floated onto a free spot of the canvas, and the canvas glides to bring it to the middle of the screen. Dialogs and fullscreen windows are left alone.
-- **Super+click drag**: the compositor moves the window. Pushed against a screen edge, it makes the canvas scroll the other way on its own while it stays there, slowly at first, then faster. Dropped within 40 pixels of another floating window beside it, it snaps `gap` pixels from it, and lines up with its nearest parallel edge when that is within 12 pixels.
+- **Super+click drag**: the compositor moves the window. Pushed against a screen edge, it makes the canvas scroll the other way on its own while it stays there, slowly at first, then faster. Where the compositor stops the window at the edge and the mouse keeps pushing, the view zooms out instead (not on Hyprland): the window follows the mouse over the zoomed-out canvas, pushing further or the wheel zooms out more, and letting go drops it there and zooms back in. Floating windows the dragged one covers slide aside on the shortest way, `gap` pixels from it, and push those they meet in turn; each one slides back home once its spot is free, and stays aside if it is still taken when you let go. Dropped within 100 pixels of another floating window beside it, it snaps `gap` pixels from it, and lines up with its nearest parallel edge when that is within 24 pixels.
 
 The rest are one-shot commands, meant to be bound to keys:
 
@@ -141,7 +141,7 @@ Everything is optional. `~/.config/infinite-desktop/config.json` (or under `$XDG
 
 - `speed`: pan speed, used when the daemon gets no argument. Default `1.0`.
 - `step`: pixels per `move` or `resize`. Default `90`.
-- `gap`: smallest space between windows laid out by `spread`, `toggle` and new windows on a canvas, and kept by a window dropped near another, from 0 to 1000; each window gets up to twice that. Default `30`.
+- `gap`: smallest space between windows laid out by `spread`, `toggle` and new windows on a canvas, kept by a window dropped near another and by the windows a drag moves aside, from 0 to 1000; each window gets up to twice that. Default `30`.
 - `pan`: keys held together to pan (let go while moving, the canvas glides on and slows down), among `super`, `alt`, `ctrl` and `shift`. It needs at least one key besides `super`, since Super alone is the drag; `[]` turns the pan off. Default `["super", "alt"]`.
 
 An unknown key or a bad value is reported with the file name, and the command stops.
