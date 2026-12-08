@@ -33,9 +33,6 @@ self: {
       kb.directions ["left" "right" "up" "down"]);
   binds = lib.optionals kb.enable (
     arrows kb.navigate "navigate"
-    ++ arrows kb.move "move"
-    ++ arrows kb.resize "resize"
-    ++ arrows kb.moveTiled "move-tiled"
     ++ bind kb.toggle "toggle"
     ++ bind kb.spread "spread"
   );
@@ -64,6 +61,11 @@ self: {
       description = "${description} Mod stands for keybinds.modifier; null leaves it unbound.";
     };
 in {
+  # the commands taken out: setting their keys says so
+  imports =
+    map (name: lib.mkRemovedOptionModule ["programs" "infinite-desktop" "keybinds" name] "the ${name} command is gone; navigate stays.")
+    ["move" "resize" "moveTiled"];
+
   options.programs.infinite-desktop = {
     enable = lib.mkEnableOption "the infinite canvas";
     package = lib.mkOption {
@@ -84,7 +86,7 @@ in {
         speed = 1.6;
         gap = 40;
       };
-      description = "Written to ~/.config/infinite-desktop/config.json: speed, step, gap, pan (see the README).";
+      description = "Written to ~/.config/infinite-desktop/config.json: speed, gap, pan (see the README).";
     };
     keybinds = {
       enable = lib.mkOption {
@@ -98,8 +100,7 @@ in {
         example = "Alt";
         description = ''
           Replaces Mod in every key combination below. Mod is Super on every
-          compositor; with modifier = "Alt" and moveTiled = "Mod+Alt",
-          move-tiled becomes Alt+Alt+arrows, so give it its own keys.
+          compositor.
         '';
       };
       directions = lib.mkOption {
@@ -107,24 +108,12 @@ in {
         default = ["Left" "Right" "Up" "Down"];
         example = ["h" "l" "k" "j"];
         description = ''
-          The keys for left, right, up and down that navigate, move, resize and
-          moveTiled put their modifiers on: the arrows, or H/L/K/J as in vim on
-          a keyboard without arrows.
+          The keys for left, right, up and down that navigate puts its
+          modifiers on: the arrows, or H/L/K/J as in vim on a keyboard without
+          arrows.
         '';
       };
       navigate = comboOption "Mod" "Modifiers for the arrows that focus the nearest window (navigate).";
-      move = comboOption "Mod+Shift" "Modifiers for the arrows that move the focused window (move).";
-      resize = comboOption "Mod+Ctrl" "Modifiers for the arrows that resize the focused window (resize).";
-      moveTiled =
-        comboOption null "Modifiers for the arrows that move the focused window among the tiles (move-tiled), for example Mod+Alt; true means Mod+Alt."
-        // {
-          # it was a boolean: true still means Mod+Alt
-          type = lib.types.coercedTo lib.types.bool (on:
-            if on
-            then "Mod+Alt"
-            else null)
-          combo;
-        };
       toggle = comboOption "Mod+D" "Key combination that switches between canvas and tiling (toggle).";
       spread = comboOption "Mod+G" "Key combination that spreads the windows apart (spread).";
     };

@@ -11,16 +11,13 @@ A small daemon watches your keyboards and mice and moves the floating windows of
 - **Super+Alt + mouse**: pan the whole canvas. The canvas follows the mouse pixel for pixel and stops when it stops; let go of the keys while the mouse still moves and it glides on, slowing down. While panning, the mouse belongs to the daemon, so the compositor sees no clicks or motion. Fullscreen and maximized windows stay put.
 - **Super+Alt + wheel**: zoom out to see more of the canvas: the first notch fits every window on screen, each further notch goes a step further or closer, down to 1/16. Each window is shown as a snapshot, scaled by the compositor around the screen center, over your wallpaper (the real windows hide meanwhile); panning still works, faster the further out you are. Press the mouse button on a snapshot to take that window along while the rest of the canvas pans, and let go to drop it there; the windows it covers move aside as on the canvas. Letting go of the keys zooms back in where you panned to.
 - **New windows on a canvas**: when every window of a workspace floats, an app that opens there tiled is floated onto a free spot of the canvas, and the canvas glides to bring it to the middle of the screen. Dialogs and fullscreen windows are left alone.
-- **Super+click drag**: the compositor moves the window. Pushed against a screen edge, where the compositor stops it, the view zooms out (not on Hyprland): the window follows the mouse over the zoomed-out canvas, pushing further or the wheel zooms out more, and letting go drops it there and zooms back in. Floating windows the dragged one covers slide aside on the shortest way, `gap` pixels from it, and push those they meet in turn; each one slides back home once its spot is free, and stays aside if it is still taken when you let go. Dropped within 30 pixels of another floating window beside it, or over it however far, it snaps `gap` pixels from it, and lines up with its nearest parallel edge when that is within 24 pixels, or 30 pixels when both windows are the same size along that edge.
+- **Super+click drag**: the compositor moves the window. Pushed against a screen edge, where the compositor stops it, the view zooms out (not on Hyprland): the window follows the mouse over the zoomed-out canvas, pushing further or the wheel zooms out more, and letting go drops it there and zooms back in. Floating windows the dragged one covers slide aside on the shortest way, `gap` pixels from it, and push those they meet in turn; each one slides back home once its spot is free, and stays aside if it is still taken when you let go. Dropped within 30 pixels of another floating window beside it, or over it however far, it snaps 5 pixels from it, and lines up with its nearest parallel edge when that is within 24 pixels, or 30 pixels when both windows are the same size along that edge. It never snaps onto a third window: it takes the next nearest snap instead, or stays where you dropped it.
 
 The rest are one-shot commands, meant to be bound to keys:
 
 | Command | Effect |
 |---|---|
 | `navigate <dir>` | Focus the nearest window in that direction and pan it to the center |
-| `move <dir>` | Move the focused floating window; at the screen edge the canvas scrolls instead |
-| `move-tiled <dir>` | Same for a floating window, the compositor's own move for a tiled one |
-| `resize <dir>` | Grow (`right`, `down`) or shrink (`left`, `up`) the focused floating window |
 | `toggle` | Tile the workspace the way its canvas stands: columns left to right, windows above one another in the same column, each column as wide as its widest window (windows already tiled go at the end); or put the windows back where they were on the canvas (windows tiled since go on free spots) |
 | `spread` | Float every window of the workspace and scatter them in a loose random cloud around the focused one, which goes to the center: each window heads off in a random direction and stops at the first free spot, between `gap` and twice `gap` pixels from the others |
 
@@ -60,13 +57,12 @@ imports = [ inputs.infinite-desktop.homeModules.default ];
 programs.infinite-desktop = {
   enable = true;
   settings.speed = 1.6;        # written to config.json, see Configuration
-  # keybinds.moveTiled = "Mod+Alt"; # off by default
 };
 ```
 
 It starts the daemon with Umbriel and binds the keys below. Set `keybinds.enable = false` to bind them yourself.
 
-The keys are options too. `keybinds.modifier` replaces Mod everywhere; `navigate`, `move`, `resize` and `moveTiled` take the modifiers for their arrows; `toggle` and `spread` take a whole key combination; `null` leaves a command unbound. Mod in these values follows `modifier`:
+The keys are options too. `keybinds.modifier` replaces Mod everywhere; `navigate` takes the modifiers for its arrows; `toggle` and `spread` take a whole key combination; `null` leaves a command unbound. Mod in these values follows `modifier`:
 
 ```nix
 # everything on Alt, for example when Hyprland already uses Super+arrows
@@ -78,8 +74,6 @@ programs.infinite-desktop.keybinds = {
   spread = null;
 };
 ```
-
-With `modifier = "Alt"`, `moveTiled = "Mod+Alt"` becomes Alt+Alt+arrows: give it other keys, such as `"Super+Alt"`.
 
 On a keyboard without arrows, `keybinds.directions` replaces them, in the order left, right, up, down: `directions = ["h" "l" "k" "j"];` as in vim.
 
@@ -118,11 +112,8 @@ Then bind the commands in your compositor:
 | Keys | Command |
 |---|---|
 | Mod+arrows | `infinite-desktop navigate <dir>` |
-| Mod+Shift+arrows | `infinite-desktop move <dir>` |
-| Mod+Ctrl+arrows | `infinite-desktop resize <dir>` |
 | Mod+D | `infinite-desktop toggle` |
 | Mod+G | `infinite-desktop spread` |
-| Mod+Alt+arrows (optional) | `infinite-desktop move-tiled <dir>` |
 
 For example `"Mod+Left" = "spawn infinite-desktop navigate left";` in Umbriel's keybinds, `hl.bind("SUPER + left", hl.dsp.exec_cmd("infinite-desktop navigate left"))` in `hyprland.lua`, `Mod+Left { spawn "infinite-desktop" "navigate" "left"; }` in niri's `binds` or `bind=SUPER,Left,spawn,infinite-desktop navigate left` in mango's.
 
@@ -133,15 +124,13 @@ Everything is optional. `~/.config/infinite-desktop/config.json` (or under `$XDG
 ```json
 {
   "speed": 1.6,
-  "step": 90,
   "gap": 30,
   "pan": ["super", "alt"]
 }
 ```
 
 - `speed`: pan speed, used when the daemon gets no argument. Default `1.0`.
-- `step`: pixels per `move` or `resize`. Default `90`.
-- `gap`: smallest space between windows laid out by `spread`, `toggle` and new windows on a canvas, kept by a window dropped near another and by the windows a drag moves aside, from 0 to 1000; each window gets up to twice that. Default `30`.
+- `gap`: smallest space between windows laid out by `spread`, `toggle` and new windows on a canvas, kept by the windows a drag moves aside, from 0 to 1000; each window gets up to twice that. Default `30`.
 - `pan`: keys held together to pan (let go while moving, the canvas glides on and slows down), among `super`, `alt`, `ctrl` and `shift`. It needs at least one key besides `super`, since Super alone is the drag; `[]` turns the pan off. Default `["super", "alt"]`.
 
 An unknown key or a bad value is reported with the file name, and the command stops.

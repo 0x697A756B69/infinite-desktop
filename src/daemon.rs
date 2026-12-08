@@ -485,9 +485,7 @@ fn gesture(
                             last = Instant::now(); // the capture is no step of the zoom
                             Vec::new()
                         }
-                        None if w.floating => {
-                            room.step(&w, &c.windows()?, gap, dt.as_secs_f64())
-                        }
+                        None if w.floating => room.step(&w, &c.windows()?, gap, dt.as_secs_f64()),
                         None => Vec::new(),
                     }
                 }
@@ -512,9 +510,12 @@ fn gesture(
     if let Some(id) = dropped {
         let windows = c.windows()?;
         let w = windows.iter().find(|w| w.id == id);
-        c.send(&Vec::from_iter(
-            w.and_then(|w| logic::magnet(w, &windows, gap)),
-        ))?;
+        if let Some(snap) = w.and_then(|w| logic::magnet(w, &windows, logic::SNAPPED)) {
+            // moved from under the pointer, it keeps the focus all the same,
+            // and the camera glides to it
+            c.send(&[snap, Action::Focus { window: id.clone() }])?;
+            *track = Some(id);
+        }
     }
     Ok(())
 }

@@ -278,8 +278,7 @@ fn id(window: &str) -> io::Result<u64> {
 }
 
 /// The request for one action, none for `Columns` (niri always tiles in
-/// columns); `width` is the tiling width. A `ResizeBy` changes one side only,
-/// as `logic::resize` gives it.
+/// columns); `width` is the tiling width.
 fn action(action: &Action, offsets: &Offsets, width: i32) -> io::Result<Option<Value>> {
     let named = |d: &Dir, column: &str, window: &str| {
         let (name, side) = match d {
@@ -299,17 +298,8 @@ fn action(action: &Action, offsets: &Offsets, width: i32) -> io::Result<Option<V
             json!({"MoveFloatingWindow": {"id": id(window)?,
                 "x": {"SetFixed": f64::from(*x) - dx}, "y": {"SetFixed": f64::from(*y) - dy}}})
         }
-        Action::ResizeBy { dw, dh } => {
-            let (name, change) = if *dw != 0 {
-                ("SetWindowWidth", dw)
-            } else {
-                ("SetWindowHeight", dh)
-            };
-            json!({ name: {"id": null, "change": {"AdjustFixed": change}} })
-        }
         Action::Focus { window } => json!({"FocusWindow": {"id": id(window)?}}),
         Action::FocusDir { dir } => named(dir, "FocusColumn", "FocusWindow"),
-        Action::MoveTiled { dir } => named(dir, "MoveColumn", "MoveWindow"),
         Action::ToggleFloating { window } => json!({"ToggleWindowFloating": {"id": id(window)?}}),
         Action::ColumnMoveToLast => json!({"MoveColumnToLast": {"focus": true}}),
         Action::ConsumeLeft => json!({"ConsumeOrExpelWindowLeft": {"id": null}}),
@@ -429,14 +419,6 @@ mod tests {
                 json!({"MoveFloatingWindow": {"id": 7, "x": {"SetFixed": 96.0}, "y": {"SetFixed": -2004.0}}}),
             ),
             (
-                Action::ResizeBy { dw: 90, dh: 0 },
-                json!({"SetWindowWidth": {"id": null, "change": {"AdjustFixed": 90}}}),
-            ),
-            (
-                Action::ResizeBy { dw: 0, dh: -40 },
-                json!({"SetWindowHeight": {"id": null, "change": {"AdjustFixed": -40}}}),
-            ),
-            (
                 Action::Focus { window: id() },
                 json!({"FocusWindow": {"id": 7}}),
             ),
@@ -455,22 +437,6 @@ mod tests {
             (
                 Action::FocusDir { dir: Dir::Down },
                 json!({"FocusWindowDown": {}}),
-            ),
-            (
-                Action::MoveTiled { dir: Dir::Left },
-                json!({"MoveColumnLeft": {}}),
-            ),
-            (
-                Action::MoveTiled { dir: Dir::Right },
-                json!({"MoveColumnRight": {}}),
-            ),
-            (
-                Action::MoveTiled { dir: Dir::Up },
-                json!({"MoveWindowUp": {}}),
-            ),
-            (
-                Action::MoveTiled { dir: Dir::Down },
-                json!({"MoveWindowDown": {}}),
             ),
             (
                 Action::ToggleFloating { window: id() },

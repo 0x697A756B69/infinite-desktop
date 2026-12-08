@@ -11,7 +11,7 @@ mod setup;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: infinite-desktop daemon [speed]
-       infinite-desktop navigate|move|move-tiled|resize <left|right|up|down>
+       infinite-desktop navigate <left|right|up|down>
        infinite-desktop toggle|spread
        infinite-desktop setup [--compositor NAME] [--remove] [--force] [--type]";
 
@@ -33,8 +33,8 @@ fn main() -> ExitCode {
         ["toggle"] => config::load().and_then(|c| commands::toggle(c.gap)),
         ["spread"] => config::load().and_then(|c| commands::spread(c.gap)),
         ["setup", rest @ ..] => setup::run(rest),
-        [cmd @ ("navigate" | "move" | "move-tiled" | "resize"), dir] => match dir.parse() {
-            Ok(dir) => config::load().and_then(|c| commands::with_dir(cmd, dir, c.step)),
+        ["navigate", dir] => match dir.parse() {
+            Ok(dir) => commands::navigate(dir),
             Err(_) => return usage(),
         },
         _ => return usage(),

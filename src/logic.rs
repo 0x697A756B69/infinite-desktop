@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 
-const MIN_SIZE: i32 = 100;
 const NEAR_CENTER: i32 = 100;
 const PROTECTED_PENALTY: f64 = 1000.0;
 const PROTECTED_APPS: [&str; 10] = [
@@ -127,77 +126,13 @@ impl FromStr for Dir {
 pub enum Action {
     MoveBy { window: String, dx: i32, dy: i32 },
     MoveTo { window: String, x: i32, y: i32 },
-    ResizeBy { dw: i32, dh: i32 },
     Focus { window: String },
     FocusDir { dir: Dir },
-    MoveTiled { dir: Dir },
     ToggleFloating { window: String },
     Columns,                    // the active workspace tiles in scrolling columns
     ColumnMoveToLast,           // the focused column
     ConsumeLeft,                // stacks the focused window into the column on its left
     SetWidth { fraction: f64 }, // of the focused column, of the tiling width
-}
-
-/// Grows no further than the screen: Hyprland cuts the capture of a larger
-/// window to the screen size, so its thumbnail would be partial.
-pub fn resize(active: &Window, screen: Screen, dir: Dir, step: i32) -> Option<Action> {
-    if !active.floating {
-        return None;
-    }
-    let grow = |size: i32, room: i32| step.min(room - size).max(0);
-    let (dw, dh) = match dir {
-        Dir::Right => (grow(active.w, screen.w), 0),
-        Dir::Left => (MIN_SIZE.max(active.w - step) - active.w, 0),
-        Dir::Down => (0, grow(active.h, screen.h)),
-        Dir::Up => (0, MIN_SIZE.max(active.h - step) - active.h),
-    };
-    // umbriel rejects a zero delta
-    (dw != 0 || dh != 0).then_some(Action::ResizeBy { dw, dh })
-}
-
-pub fn move_window(
-    active: &Window,
-    windows: &[Window],
-    screen: Screen,
-    dir: Dir,
-    step: i32,
-) -> Vec<Action> {
-    if !active.floating {
-        return vec![];
-    }
-    let ((dx, dy), room) = match dir {
-        Dir::Left => ((-1, 0), active.x - screen.x),
-        Dir::Right => ((1, 0), screen.x + screen.w - active.x - active.w),
-        Dir::Up => ((0, -1), active.y - screen.y),
-        Dir::Down => ((0, 1), screen.y + screen.h - active.y - active.h),
-    };
-    // room is not clamped: a window already past the edge comes back on screen
-    let moved = step.min(room);
-    let mut actions = Vec::new();
-    if moved != 0 {
-        actions.push(move_by(active, dx * moved, dy * moved));
-    }
-    if moved != step {
-        let others = windows
-            .iter()
-            .filter(|w| w.floating && !w.fullscreen && w.id != active.id);
-        actions.extend(others.map(|w| move_by(w, -dx * step, -dy * step)));
-    }
-    actions
-}
-
-pub fn move_tiled(
-    active: &Window,
-    windows: &[Window],
-    screen: Screen,
-    dir: Dir,
-    step: i32,
-) -> Vec<Action> {
-    if active.floating {
-        move_window(active, windows, screen, dir, step)
-    } else {
-        vec![Action::MoveTiled { dir }]
-    }
 }
 
 pub fn navigate(
@@ -703,33 +638,31 @@ impl Glide {
 
 /// How far a dropped window goes, at most, to snap to a neighbour.
 const MAGNET: i32 = 30;
+/// Pixels left between a snapped window and its neighbour: tighter than `gap`.
+pub const SNAPPED: i32 = 5;
 /// How far apart two parallel edges of neighbours may be, at most, to align.
 const ALIGN: i32 = 24;
 
-/// Snaps `w`, just dropped, `gap` away from the nearest floating window of
-/// its workspace facing it within `MAGNET` pixels, each axis apart, or over
-/// it, however far; then, on the other axis, when it did not snap there,
-/// aligns it with that neighbour's nearest parallel edge within `ALIGN`
-/// pixels, or `MAGNET` when both are the same size there.
+/// Snaps `w`, just dropped, on one axis, `gap` away from the nearest floating
+/// window of its workspace facing it within `MAGNET` pixels, or over it,
+/// however far, and aligns it on the other axis with that neighbour's nearest
+/// parallel edge within `ALIGN` pixels, or `MAGNET` when both are the same
+/// size there. It never lands on another window: the next nearest snap is
+/// taken instead, unaligned if need be, or none.
 pub fn magnet(w: &Window, others: &[Window], gap: i32) -> Option<Action> {
     let near = |o: &&Window| {
         o.id != w.id && o.floating && o.workspace == w.workspace && !o.fullscreen && !o.minimized
     };
-    let nearest = |moves: &mut dyn Iterator<Item = (i32, usize)>, reach: i32| {
-        moves
-            .filter(|(d, _)| d.abs() <= reach)
-            .min_by_key(|(d, _)| d.abs())
-    };
     // (start, size) of a window on each axis
     let span = |o: &Window, axis: usize| if axis == 0 { (o.x, o.w) } else { (o.y, o.h) };
-    let snap = |axis: usize| {
+    let snaps = |axis: usize| {
         let (ws, wl) = span(w, axis);
         let (cs, cl) = span(w, 1 - axis);
-        let moves = others
+        others
             .iter()
             .enumerate()
             .filter(|(_, o)| near(o))
-            .filter_map(|(i, o)| {
+            .filter_map(move |(i, o)| {
                 let (os, ol) = span(o, axis);
                 let (ps, pl) = span(o, 1 - axis);
                 // side by side on that axis: they share a row
@@ -744,28 +677,39 @@ pub fn magnet(w: &Window, others: &[Window], gap: i32) -> Option<Action> {
                     let over = os < ws + wl && ws < os + ol;
                     (if over { 0 } else { d }, d, i)
                 })
-            });
-        moves
+            })
             .filter(|(reach, _, _)| reach.abs() <= MAGNET)
-            .min_by_key(|(_, d, _)| d.abs())
-            .map(|(_, d, i)| (d, i))
+            .map(move |(_, d, i)| (axis, d, i))
     };
     let align = |axis: usize, i: usize| {
         let (ws, wl) = span(w, axis);
         let (os, ol) = span(&others[i], axis);
-        let mut moves = [(os - ws, i), (os + ol - ws - wl, i)].into_iter();
         // the same size: lined up from a little further
         let reach = if ol == wl { MAGNET } else { ALIGN };
-        nearest(&mut moves, reach).map_or(0, |(d, _)| d)
+        [os - ws, os + ol - ws - wl]
+            .into_iter()
+            .filter(|d| d.abs() <= reach)
+            .min_by_key(|d| d.abs())
+            .unwrap_or(0)
     };
-    // over a neighbour, it snaps on both axes: only the shorter way out
-    let (x, y) = match (snap(0), snap(1)) {
-        (Some(x), Some(y)) if x.0.abs() <= y.0.abs() => (Some(x), None),
-        (Some(_), Some(y)) => (None, Some(y)),
-        both => both,
+    // where it lands covers none of its neighbours
+    let free = |(dx, dy): (i32, i32)| {
+        let r = (w.x + dx, w.y + dy, w.w, w.h);
+        !others
+            .iter()
+            .filter(near)
+            .any(|o| overlap(r, (o.x, o.y, o.w, o.h)))
     };
-    let dx = x.map_or_else(|| y.map_or(0, |(_, i)| align(0, i)), |(d, _)| d);
-    let dy = y.map_or_else(|| x.map_or(0, |(_, i)| align(1, i)), |(d, _)| d);
+    // snapped on one axis only, the shortest way that lands free, aligned
+    // on the other when that lands free too
+    let mut snaps: Vec<_> = snaps(0).chain(snaps(1)).collect();
+    snaps.sort_by_key(|&(_, d, _)| d.abs());
+    let (dx, dy) = snaps.into_iter().find_map(|(axis, d, i)| {
+        let along = |a: i32| if axis == 0 { (d, a) } else { (a, d) };
+        [along(align(1 - axis, i)), along(0)]
+            .into_iter()
+            .find(|&m| free(m))
+    })?;
     (dx != 0 || dy != 0).then(|| Action::MoveBy {
         window: w.id.clone(),
         dx,
@@ -1123,18 +1067,11 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    const STEP: i32 = 90; // the step the Python cases were captured with
     const SCREEN: Screen = Screen {
         x: 0,
         y: 0,
         w: 2560,
         h: 1440,
-    };
-    const BIG: Screen = Screen {
-        x: 0,
-        y: 0,
-        w: 10_000,
-        h: 10_000,
     };
 
     /// A floating window on workspace 1.
@@ -1323,6 +1260,25 @@ mod tests {
     }
 
     #[test]
+    fn magnet_never_covers_another_window() {
+        let o = win("o", 0, 0, 400, 300);
+        let moves = |a: &Window, others: &[Window]| {
+            magnet(a, others, 30).map(|a| match a {
+                Action::MoveBy { dx, dy, .. } => (dx, dy),
+                other => panic!("{other:?}"),
+            })
+        };
+        // pushed out of o on the right, it would land on p: out the bottom
+        let p = win("p", 430, 0, 200, 300);
+        let a = win("a", 250, 50, 200, 200);
+        assert_eq!(moves(&a, &[o.clone(), p]), Some((0, 280)));
+        // snapped below o, it would cover q, between them: snapped below q
+        let q = win("q", 150, 310, 100, 30);
+        let a = win("a", 100, 345, 200, 200);
+        assert_eq!(moves(&a, &[o, q]), Some((0, 25)));
+    }
+
+    #[test]
     fn magnet_leaves_far_or_unrelated_windows() {
         let o = win("o", 0, 0, 400, 300);
         assert_eq!(magnet_moves(&win("a", 600, 0, 200, 200), &o), None);
@@ -1336,103 +1292,6 @@ mod tests {
         let mut away = o;
         away.workspace = "2".into();
         assert_eq!(magnet_moves(&win("a", 440, 0, 200, 200), &away), None);
-    }
-
-    #[test]
-    fn resize_stops_at_the_screen_size() {
-        let w = win("a", 0, 0, 1880, 1000);
-        let screen = Screen {
-            x: 0,
-            y: 0,
-            w: 1920,
-            h: 1080,
-        };
-        assert_eq!(
-            resize(&w, screen, Dir::Right, 100),
-            Some(Action::ResizeBy { dw: 40, dh: 0 })
-        );
-        assert_eq!(
-            resize(&w, screen, Dir::Down, 100),
-            Some(Action::ResizeBy { dw: 0, dh: 80 })
-        );
-        let full = Window {
-            w: 1920,
-            h: 1080,
-            ..w
-        };
-        assert_eq!(resize(&full, screen, Dir::Right, 100), None);
-        assert_eq!(resize(&full, screen, Dir::Down, 100), None);
-    }
-
-    #[test]
-    fn resize_matches_python() {
-        for c in cases("resize") {
-            let got = Vec::from_iter(resize(
-                c.active.as_ref().unwrap(),
-                BIG,
-                c.dir.unwrap(),
-                STEP,
-            ));
-            assert_eq!(got, c.expected, "{}", c.name);
-        }
-    }
-
-    #[test]
-    fn resize_at_minimum_sends_nothing() {
-        let w = win("a", 0, 0, 100, 100);
-        assert_eq!(resize(&w, BIG, Dir::Left, STEP), None);
-        assert_eq!(resize(&w, BIG, Dir::Up, STEP), None);
-    }
-
-    #[test]
-    fn step_comes_from_the_caller() {
-        let w = win("a", 500, 0, 300, 300);
-        assert_eq!(
-            move_window(&w, &[], SCREEN, Dir::Left, 50),
-            vec![move_by(&w, -50, 0)]
-        );
-    }
-
-    #[test]
-    fn move_matches_python() {
-        for c in cases("move") {
-            let got = move_window(
-                c.active.as_ref().unwrap(),
-                &c.windows,
-                c.screen,
-                c.dir.unwrap(),
-                STEP,
-            );
-            assert_eq!(got, c.expected, "{}", c.name);
-        }
-    }
-
-    #[test]
-    fn move_tiled_matches_python() {
-        for c in cases("move_tiled") {
-            let got = move_tiled(
-                c.active.as_ref().unwrap(),
-                &c.windows,
-                c.screen,
-                c.dir.unwrap(),
-                STEP,
-            );
-            assert_eq!(got, c.expected, "{}", c.name);
-        }
-    }
-
-    #[test]
-    fn move_at_the_edge_leaves_fullscreen_windows_put() {
-        let active = win("a", 0, 0, 800, 600);
-        let full = Window {
-            fullscreen: true,
-            ..win("f", 0, 0, 2560, 1440)
-        };
-        let others = [active.clone(), win("b", 1000, 0, 800, 600), full];
-        assert_eq!(
-            move_window(&active, &others, SCREEN, Dir::Left, 50),
-            [move_by(&others[1], 50, 0)]
-        );
     }
 
     #[test]

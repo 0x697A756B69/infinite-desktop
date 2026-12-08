@@ -8,26 +8,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const LOCK_FILE: &str = "floating_tile_toggle.lock"; // in $XDG_RUNTIME_DIR
 const STATE_FILE: &str = "floating_tile_state.json";
 
-/// `navigate`, `move`, `move-tiled` or `resize`; only `navigate` acts with no
-/// focused window.
-pub fn with_dir(cmd: &str, dir: Dir, step: i32) -> io::Result<()> {
+/// Focuses the nearest window in `dir`.
+pub fn navigate(dir: Dir) -> io::Result<()> {
     let mut conn = compositor::open()?;
     let focused = conn.focused_window()?;
     let screen = conn.screen()?;
-    if cmd == "resize" {
-        let action = focused.and_then(|w| logic::resize(&w, screen, dir, step));
-        return conn.send(action.as_slice());
-    }
     let workspace = conn.active_workspace()?;
     let mut windows = conn.windows()?;
     windows.retain(|w| w.workspace == workspace);
-    let actions = match (cmd, focused) {
-        ("navigate", focused) => logic::navigate(&windows, focused.as_ref(), screen, dir),
-        (_, None) => return Ok(()),
-        ("move", Some(active)) => logic::move_window(&active, &windows, screen, dir, step),
-        (_, Some(active)) => logic::move_tiled(&active, &windows, screen, dir, step),
-    };
-    conn.send(&actions)
+    conn.send(&logic::navigate(&windows, focused.as_ref(), screen, dir))
 }
 
 /// Floats the workspace back to its canvas, the windows tiled since put on

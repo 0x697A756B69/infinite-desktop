@@ -157,10 +157,7 @@ impl Conn {
         }
         let keeps = matches!(
             a,
-            Action::MoveBy { .. }
-                | Action::MoveTo { .. }
-                | Action::ResizeBy { .. }
-                | Action::Focus { .. }
+            Action::MoveBy { .. } | Action::MoveTo { .. } | Action::Focus { .. }
         );
         if let Action::ColumnMoveToLast = a {
             return self.column_move_to_last();
@@ -413,11 +410,8 @@ fn command(action: &Action, clients: &mut Clients) -> io::Result<String> {
             let c = client(clients, window)?;
             move_by(clients, window, x - c.x, y - c.y)
         }
-        // mango keeps a floating window's corner as it resizes it
-        Action::ResizeBy { dw, dh } => Ok(format!("resizewin,{},{}", offset(*dw), offset(*dh))),
         Action::Focus { window } => Ok(format!("focusid client,{}", client(clients, window)?.id)),
         Action::FocusDir { dir: d } => Ok(format!("focusdir,{}", d.name())),
-        Action::MoveTiled { dir: d } => Ok(format!("exchange_client,{}", d.name())),
         Action::ToggleFloating { window } => Ok(format!(
             "togglefloating client,{}",
             client(clients, window)?.id

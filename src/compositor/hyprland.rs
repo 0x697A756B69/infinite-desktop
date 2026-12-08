@@ -422,26 +422,10 @@ fn lua(action: &Action, workspace: &str) -> String {
             "hl.dsp.window.move({{ {}, x = {x}, y = {y}, relative = false }})",
             window(id)
         )),
-        // Hyprland resizes a floating window about its centre: move it back
-        Action::ResizeBy { dw, dh } => format!(
-            "{} {}",
-            dispatch(format!(
-                "hl.dsp.window.resize({{ x = {dw}, y = {dh}, relative = true }})"
-            )),
-            dispatch(format!(
-                "hl.dsp.window.move({{ x = {}, y = {}, relative = true }})",
-                dw / 2,
-                dh / 2
-            ))
-        ),
         Action::Focus { window: id } => dispatch(format!("hl.dsp.focus({{ {} }})", window(id))),
         Action::FocusDir { dir: d } => {
             dispatch(format!(r#"hl.dsp.focus({{ direction = "{}" }})"#, dir(d)))
         }
-        Action::MoveTiled { dir: d } => dispatch(format!(
-            r#"hl.dsp.window.move({{ direction = "{}" }})"#,
-            dir(d)
-        )),
         Action::ToggleFloating { window: id } => dispatch(format!(
             r#"hl.dsp.window.float({{ {}, action = "toggle" }})"#,
             window(id)
@@ -578,10 +562,6 @@ mod tests {
                 r#"hl.dsp.focus({ direction = "l" })"#,
             ),
             (
-                Action::MoveTiled { dir: Dir::Down },
-                r#"hl.dsp.window.move({ direction = "d" })"#,
-            ),
-            (
                 Action::ToggleFloating { window: id() },
                 r#"hl.dsp.window.float({ window = "stableid:18000002", action = "toggle" })"#,
             ),
@@ -601,16 +581,6 @@ mod tests {
                 "{action:?}"
             );
         }
-    }
-
-    #[test]
-    fn resize_keeps_the_top_left_corner() {
-        // Hyprland resizes a floating window about its centre
-        assert_eq!(
-            lua(&Action::ResizeBy { dw: 90, dh: 0 }, "1"),
-            "hl.dispatch(hl.dsp.window.resize({ x = 90, y = 0, relative = true })) \
-             hl.dispatch(hl.dsp.window.move({ x = 45, y = 0, relative = true }))"
-        );
     }
 
     #[test]

@@ -33,7 +33,6 @@ struct Area {
     x: i32,
     y: i32,
     width: i32,
-    height: i32,
 }
 
 #[derive(Deserialize)]
@@ -207,7 +206,7 @@ impl Compositor for Conn {
 
     /// Reads one reply per action.
     fn send(&mut self, actions: &[Action]) -> io::Result<()> {
-        let needs_area = |a: &Action| matches!(a, Action::MoveTo { .. } | Action::ResizeBy { .. });
+        let needs_area = |a: &Action| matches!(a, Action::MoveTo { .. });
         let area = if actions.iter().any(needs_area) {
             self.focused_output()?.usable_area
         } else {
@@ -239,18 +238,9 @@ fn to_json(action: &Action, area: &Area) -> Value {
         Action::MoveTo { window, x, y } => {
             json!({"action": "window-move-to", "window": window, "anchor": "top_left", "x": x - area.x, "y": y - area.y})
         }
-        Action::ResizeBy { dw, dh: 0 } => {
-            json!({"action": "window-modify-width-right", "delta": f64::from(*dw) / f64::from(area.width)})
-        }
-        Action::ResizeBy { dh, .. } => {
-            json!({"action": "window-modify-height-down", "delta": f64::from(*dh) / f64::from(area.height)})
-        }
         Action::Focus { window } => json!({"action": "window-focus", "window": window}),
         Action::FocusDir { dir } => {
             json!({ "action": format!("window-focus-{dir:?}").to_lowercase() })
-        }
-        Action::MoveTiled { dir } => {
-            json!({ "action": format!("window-move-{dir:?}").to_lowercase() })
         }
         Action::ToggleFloating { window } => {
             json!({"action": "window-toggle-floating", "window": window})
@@ -300,24 +290,12 @@ mod tests {
                 json!({"cmd": "action", "action": "window-move-to", "window": "a", "anchor": "top_left", "x": 90, "y": 23}),
             ),
             (
-                Action::ResizeBy { dw: -50, dh: 0 },
-                json!({"cmd": "action", "action": "window-modify-width-right", "delta": -0.05}),
-            ),
-            (
-                Action::ResizeBy { dw: 0, dh: 90 },
-                json!({"cmd": "action", "action": "window-modify-height-down", "delta": 0.1}),
-            ),
-            (
                 Action::Focus { window: id() },
                 json!({"cmd": "action", "action": "window-focus", "window": "a"}),
             ),
             (
                 Action::FocusDir { dir: Dir::Left },
                 json!({"cmd": "action", "action": "window-focus-left"}),
-            ),
-            (
-                Action::MoveTiled { dir: Dir::Down },
-                json!({"cmd": "action", "action": "window-move-down"}),
             ),
             (
                 Action::ToggleFloating { window: id() },
@@ -345,7 +323,6 @@ mod tests {
                 x: 10,
                 y: 27,
                 width: 1000,
-                height: 900,
             };
             assert_eq!(to_json(&action, &area), expected);
         }

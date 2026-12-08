@@ -9,20 +9,23 @@ use std::path::PathBuf;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub speed: f64,
-    pub step: i32,
     /// Pixels between windows laid out by `spread`.
     pub gap: i32,
     /// Keys held together to pan the canvas.
     pub pan: Vec<Modifier>,
+    /// The step of the removed `move` and `resize`: still read, so that an
+    /// older config loads.
+    #[serde(rename = "step")]
+    _step: Option<serde::de::IgnoredAny>,
 }
 
 impl Default for Config {
     fn default() -> Config {
         Config {
             speed: 1.0,
-            step: 90,
             gap: 30,
             pan: vec![Modifier::Super, Modifier::Alt],
+            _step: None,
         }
     }
 }
@@ -48,9 +51,6 @@ pub fn load() -> io::Result<Config> {
 
 fn parse(text: &str) -> io::Result<Config> {
     let config: Config = serde_json::from_str(text)?;
-    if !(1..=10_000).contains(&config.step) {
-        return Err(io::Error::other("step must be between 1 and 10000"));
-    }
     if !(0..=1000).contains(&config.gap) {
         return Err(io::Error::other("gap must be between 0 and 1000"));
     }
@@ -71,20 +71,18 @@ mod tests {
     #[test]
     fn empty_config_gives_defaults() {
         let c = parse("{}").unwrap();
-        assert_eq!((c.speed, c.step, c.gap), (1.0, 90, 30));
+        assert_eq!((c.speed, c.gap), (1.0, 30));
     }
 
     #[test]
-    fn keys_override_defaults() {
+    fn keys_override_defaults_and_step_is_ignored() {
         let c = parse(r#"{"speed": 1.6, "step": 50}"#).unwrap();
-        assert_eq!((c.speed, c.step), (1.6, 50));
+        assert_eq!(c.speed, 1.6);
     }
 
     #[test]
-    fn typo_or_bad_step_is_an_error() {
+    fn typo_or_bad_value_is_an_error() {
         assert!(parse(r#"{"sped": 2}"#).is_err());
-        assert!(parse(r#"{"step": 0}"#).is_err());
-        assert!(parse(r#"{"step": 2000000000}"#).is_err());
         assert!(parse(r#"{"speed": 0}"#).is_err());
         assert!(parse(r#"{"speed": 1e999}"#).is_err());
         assert!(parse(r#"{"gap": -1}"#).is_err());

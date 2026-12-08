@@ -88,10 +88,10 @@ mod tests {
     #[test]
     fn writes_the_daemon_and_the_keys() {
         let combo = Combo::parse("Super+Shift", false).unwrap().with("Up");
-        let text = render("/bin/i", &[(combo, "move up".into())]);
+        let text = render("/bin/i", &[(combo, "navigate up".into())]);
         assert_eq!(
             text,
-            "exec_once=/bin/i daemon\nbind=SUPER+SHIFT,Up,spawn,/bin/i move up\n"
+            "exec_once=/bin/i daemon\nbind=SUPER+SHIFT,Up,spawn,/bin/i navigate up\n"
         );
     }
 }

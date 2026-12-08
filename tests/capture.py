@@ -41,9 +41,6 @@ def run(script, name, dir, active, windows=(), screen=SCREEN):
                           "height": screen["h"], "focused": True}],
         }[args[0]]
 
-    def resize_window_exact(w, h, address, timeout=2):
-        actions.append({"kind": "resize_by", "dw": w - active["w"], "dh": h - active["h"]})
-
     def dispatch(expr, timeout=2):
         window = re.search(r'address:(\w+)', expr).group(1)
         x, y = (int(re.search(rf'\b{k} = (-?\d+)', expr).group(1)) for k in "xy")
@@ -54,25 +51,15 @@ def run(script, name, dir, active, windows=(), screen=SCREEN):
         for e in exprs:
             dispatch(e)
 
-    def move_window_tiled(direction):
-        actions.append({"kind": "move_tiled", "dir": DIRS[direction]})
-
     def move_focus(direction):
         actions.append({"kind": "focus_dir", "dir": DIRS[direction]})
 
     def focus_window(address):
         actions.append({"kind": "focus", "window": address})
 
-    class subprocess:
-        def run(args, timeout):  # move_window_tiled.py runs move_window.py
-            sys.argv = args[1:]
-            importlib.import_module("move_window").main()
-
-    modules = ["resize_window", "move_window", "move_window_tiled", "navigate_windows",
-               "floating_tile_toggle"]
+    modules = ["navigate_windows", "floating_tile_toggle"]
     for module in map(importlib.import_module, modules):
-        for fake in [hyprctl_json, resize_window_exact, dispatch, batch_async,
-                     move_window_tiled, move_focus, focus_window, subprocess]:
+        for fake in [hyprctl_json, dispatch, batch_async, move_focus, focus_window]:
             if hasattr(module, fake.__name__):
                 setattr(module, fake.__name__, fake)
     sys.argv = [script, dir]
@@ -82,40 +69,6 @@ def run(script, name, dir, active, windows=(), screen=SCREEN):
         pass
     return {"name": name, "dir": dir, "screen": screen, "active": active,
             "windows": list(windows), "expected": actions}
-
-
-def resize_cases():
-    a = win("a", 500, 300, 800, 600)
-    return [
-        run("resize_window", "resize_right", "right", a),
-        run("resize_window", "resize_left", "left", a),
-        run("resize_window", "resize_down", "down", a),
-        run("resize_window", "resize_up", "up", a),
-        run("resize_window", "resize_left_clamps_at_100", "left", win("a", 500, 300, 150, 600)),
-        run("resize_window", "resize_tiled_does_nothing", "right", win("a", 0, 0, 800, 600, False)),
-    ]
-
-
-def move_cases():
-    b, c = win("b", 1000, 500, 400, 300), win("c", 100, 900, 300, 300)
-    t = win("t", 0, 0, 1280, 1440, False)
-
-    def move(name, dir, a, script="move_window"):
-        return run(script, name, dir, a, [a, b, c, t])
-    return [
-        move("move_free_right", "right", win("a", 500, 300, 800, 600)),
-        move("move_hits_right_edge", "right", win("a", 1720, 300, 800, 600)),
-        move("move_exactly_90_room", "right", win("a", 1670, 300, 800, 600)),
-        move("move_already_at_edge", "right", win("a", 1760, 300, 800, 600)),
-        move("move_offscreen_left", "left", win("a", -200, 300, 800, 600)),
-        move("move_vertical_down", "down", win("a", 500, 800, 800, 600)),
-        move("move_tiled_window_does_nothing", "right", win("a", 1280, 0, 1280, 1440, False)),
-    ], [
-        move("tiled_window_moves_in_layout", "left", win("a", 1280, 0, 1280, 1440, False),
-             "move_window_tiled"),
-        move("floating_window_delegates_to_move", "up", win("a", 500, 50, 800, 600),
-             "move_window_tiled"),
-    ]
 
 
 def navigate_cases():
@@ -189,8 +142,5 @@ def toggle_cases():
 
 
 CASES.mkdir(exist_ok=True)
-move, move_tiled = move_cases()
-for name, cases in [("resize", resize_cases()), ("move", move), ("move_tiled", move_tiled),
-                    ("navigate", navigate_cases()),
-                    ("toggle", toggle_cases())]:
+for name, cases in [("navigate", navigate_cases()), ("toggle", toggle_cases())]:
     (CASES / f"{name}.json").write_text(json.dumps(cases, indent=1) + "\n")

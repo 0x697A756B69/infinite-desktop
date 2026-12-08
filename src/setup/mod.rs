@@ -56,16 +56,8 @@ const TARGETS: [&Target; 4] = [
 ];
 
 /// Name, what it does, whether the arrows complete it, an example.
-const FUNCTIONS: [(&str, &str, bool, &str); 6] = [
+const FUNCTIONS: [(&str, &str, bool, &str); 3] = [
     ("navigate", "focus the nearest window", true, "Super"),
-    ("move", "move the focused window", true, "Super+Shift"),
-    ("resize", "resize the focused window", true, "Super+Ctrl"),
-    (
-        "move-tiled",
-        "move the focused window among the tiles",
-        true,
-        "Super+Alt",
-    ),
     (
         "toggle",
         "switch between canvas and tiling",
@@ -393,11 +385,7 @@ fn ask_dirs(before: Option<[String; 4]>, input: &mut impl Ask) -> io::Result<[St
     let owned = |keys: [&str; 4]| keys.map(String::from);
     let before = before.unwrap_or_else(|| owned(ARROWS));
     let shown = format!("now {}", keys::directions(&before));
-    ui::question(
-        "directions",
-        "for navigate, move, resize, move-tiled",
-        &shown,
-    );
+    ui::question("directions", "for navigate", &shown);
     loop {
         let choice = input.choice(
             "    (a) arrows ←→↑↓  (v) vim H/L/K/J  (o) your own four keys [Enter keeps]: ",
@@ -409,11 +397,7 @@ fn ask_dirs(before: Option<[String; 4]>, input: &mut impl Ask) -> io::Result<[St
             "v" => return Ok(owned(VIM)),
             "o" => {}
             _ => {
-                ui::question(
-                    "directions",
-                    "for navigate, move, resize, move-tiled",
-                    &shown,
-                );
+                ui::question("directions", "for navigate", &shown);
                 continue;
             }
         }
@@ -758,7 +742,7 @@ mod tests {
         fs::write(&json, settings).unwrap();
 
         // toggle on Super+D, taken: another key; Enter keeps config.json's pan
-        let answers = "v\nSuper\n\n\n\nSuper+D\na\nSuper+T\n\n\n";
+        let answers = "v\nSuper\nSuper+D\na\nSuper+T\n\n\n";
         install(
             &niri::TARGET,
             &dir,
@@ -778,7 +762,7 @@ mod tests {
             &niri::TARGET,
             &dir,
             "/bin/i",
-            &mut Typed("\n\n\n\n\n\n\n-\n".as_bytes()),
+            &mut Typed("\n\n\n\n-\n".as_bytes()),
         )
         .unwrap();
         assert_eq!(
