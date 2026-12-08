@@ -238,7 +238,6 @@ fn gesture(
     let mut room = logic::Room::default(); // the windows moved out of the drag's way
     let mut camera = logic::Camera::default();
     let (mut glide, mut panning) = (logic::Inertia::default(), false);
-    let mut edge = logic::EdgeScroll::default();
     let mut zoom: Option<Zoom> = None;
     let (mut ahead, mut tried) = (None::<Ahead>, false); // one try per zoom
     let mut target = 1.0; // the scale the zoom heads for
@@ -312,7 +311,7 @@ fn gesture(
         } else {
             0.0
         };
-        // the pan and the push at the edge both move windows every frame
+        // the pan and the windows moved aside move every frame
         if !still {
             c.animate(Animation::Moves, false)?;
             still = true;
@@ -320,7 +319,6 @@ fn gesture(
         let actions = if mods.pan() || camera.moving() || zoom.is_some() || glide.moving() {
             (dragged, dropped) = (None, None);
             room = logic::Room::default();
-            edge = logic::EdgeScroll::default();
             stick = logic::EdgeStick::default();
             if auto && !mods.btn {
                 // the window dropped: the view goes back, at once
@@ -451,7 +449,7 @@ fn gesture(
                     Vec::new()
                 }
             }
-        } else if raw == [0, 0] && !edge.active() && !room.moving() {
+        } else if raw == [0, 0] && !room.moving() {
             Vec::new() // dragging, but the mouse did not move
         } else {
             let focused = logged(c.focused_window())?.flatten();
@@ -462,7 +460,6 @@ fn gesture(
                 Some(w) if Some(&w.id) == dragged.as_ref() => {
                     dropped = w.floating.then(|| w.id.clone());
                     let screen = c.screen()?;
-                    let (dx, dy) = edge.step(&w, screen, raw, dt.as_secs_f64());
                     // the view made ahead, while the drag goes on: it shows at
                     // once at the edge. Not where the capture moves windows.
                     if !tried && clicker.is_some() && w.floating && c.captures_offscreen() {
@@ -488,30 +485,15 @@ fn gesture(
                             last = Instant::now(); // the capture is no step of the zoom
                             Vec::new()
                         }
-                        None => {
-                            let mut moves = shift(c, None, Some(&w.id), dx, dy)?;
-                            room.shift(dx, dy);
-                            if w.floating {
-                                let mut windows = c.windows()?;
-                                // as they are once the shift is through
-                                for o in windows.iter_mut().filter(|o| {
-                                    o.floating
-                                        && !o.fullscreen
-                                        && o.workspace == w.workspace
-                                        && o.id != w.id
-                                }) {
-                                    (o.x, o.y) = (o.x + dx, o.y + dy);
-                                }
-                                moves.extend(room.step(&w, &windows, gap, dt.as_secs_f64()));
-                            }
-                            moves
+                        None if w.floating => {
+                            room.step(&w, &c.windows()?, gap, dt.as_secs_f64())
                         }
+                        None => Vec::new(),
                     }
                 }
                 _ => {
                     dragged = None; // focus moved: the next frame drags the new window
                     room = logic::Room::default();
-                    edge = logic::EdgeScroll::default();
                     stick = logic::EdgeStick::default();
                     Vec::new()
                 }

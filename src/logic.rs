@@ -5,12 +5,6 @@ use std::str::FromStr;
 const MIN_SIZE: i32 = 100;
 const NEAR_CENTER: i32 = 100;
 const PROTECTED_PENALTY: f64 = 1000.0;
-const EDGE_MARGIN: i32 = 10;
-/// Edge scrolling, in pixels per second: its speed when it starts, how much
-/// it gains each second, and its top speed.
-const EDGE_START: f64 = 400.0;
-const EDGE_GAIN: f64 = 1600.0;
-const EDGE_MAX: f64 = 3200.0;
 const PROTECTED_APPS: [&str; 10] = [
     "brave-browser",
     "chromium",
@@ -918,15 +912,6 @@ impl Room {
         self.pushed.values().any(|p| p.sent != p.target)
     }
 
-    /// The view moved by (`dx`, `dy`), these windows with it.
-    pub fn shift(&mut self, dx: i32, dy: i32) {
-        let by = |(x, y): (i32, i32)| (x + dx, y + dy);
-        for p in self.pushed.values_mut() {
-            (p.home, p.sent, p.target) = (by(p.home), by(p.sent), by(p.target));
-            p.at = (p.at.0 + f64::from(dx), p.at.1 + f64::from(dy));
-        }
-    }
-
     /// The drag over: each window still on its way goes to its spot at once.
     pub fn finish(self) -> Vec<Action> {
         self.pushed
@@ -938,78 +923,6 @@ impl Room {
                 dy: p.target.1 - p.sent.1,
             })
             .collect()
-    }
-}
-
-/// How far to shift the other windows while `dragged` is pushed against a screen edge.
-pub fn edge_push(dragged: &Window, screen: Screen, mdx: i32, mdy: i32) -> (i32, i32) {
-    let push = |start: i32, size: i32, screen_start: i32, screen_size: i32, m: i32| {
-        let low = start <= screen_start + EDGE_MARGIN;
-        let high = start + size >= screen_start + screen_size - EDGE_MARGIN;
-        if (high && m > 0) || (low && m < 0) {
-            -m
-        } else {
-            0
-        }
-    };
-    (
-        push(dragged.x, dragged.w, screen.x, screen.w, mdx),
-        push(dragged.y, dragged.h, screen.y, screen.h, mdy),
-    )
-}
-
-/// Scrolls the canvas while a dragged window stays against the screen edge it
-/// was pushed into, without the mouse moving: slowly at first, faster the
-/// longer it stays. Pulling the window away, or off the edge, stops it.
-#[derive(Default)]
-pub struct EdgeScroll {
-    dir: [i32; 2], // the way the canvas goes, per axis: -1, 0 or 1
-    held: f64,     // seconds of scrolling
-    owed: [f64; 2],
-}
-
-impl EdgeScroll {
-    pub fn active(&self) -> bool {
-        self.dir != [0, 0]
-    }
-
-    /// One frame of `dt` seconds, `mouse` the motion since the last. Returns
-    /// how far to shift the other windows.
-    pub fn step(
-        &mut self,
-        dragged: &Window,
-        screen: Screen,
-        mouse: [i32; 2],
-        dt: f64,
-    ) -> (i32, i32) {
-        let pushed = edge_push(dragged, screen, mouse[0], mouse[1]);
-        // a mouse motion towards the edge the canvas goes from: still against it?
-        let against = edge_push(dragged, screen, -self.dir[0], -self.dir[1]);
-        for (i, (p, a)) in [(pushed.0, against.0), (pushed.1, against.1)]
-            .into_iter()
-            .enumerate()
-        {
-            self.dir[i] = if p != 0 {
-                p.signum()
-            } else if a != 0 && mouse[i] * self.dir[i] <= 0 {
-                self.dir[i]
-            } else {
-                0
-            };
-        }
-        if !self.active() {
-            *self = EdgeScroll::default();
-            return (0, 0);
-        }
-        self.held += dt;
-        let speed = (EDGE_START + EDGE_GAIN * self.held).min(EDGE_MAX);
-        let mut axis = |i: usize| {
-            self.owed[i] += f64::from(self.dir[i]) * speed * dt;
-            let whole = self.owed[i].trunc();
-            self.owed[i] -= whole;
-            whole as i32
-        };
-        (axis(0), axis(1))
     }
 }
 
@@ -1361,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn room_follows_the_view_and_leaves_the_rest() {
+    fn room_goes_home_and_finishes_on_drop() {
         let mut room = Room::default();
         let mut ws = vec![win("o", 0, 0, 400, 300)];
         let d = win("d", 100, 250, 200, 200);
@@ -1370,12 +1283,10 @@ mod tests {
             room_settle(&mut room, &d, &mut ws),
             vec![("o".into(), 0, -60)]
         );
-        // the view moves, home with it
-        room.shift(-50, 0);
-        ws[0].x -= 50;
+        // the spot free again: home
         let d = win("d", 1000, 250, 200, 200);
         room_settle(&mut room, &d, &mut ws);
-        assert_eq!((ws[0].x, ws[0].y), (-50, 0));
+        assert_eq!((ws[0].x, ws[0].y), (0, 0));
         // the drop mid-way: straight to the spot
         let d = win("d", 0, 250, 200, 200);
         let moved: Vec<Action> = room
@@ -1387,7 +1298,7 @@ mod tests {
             Action::MoveBy { dx, dy, .. } => (s.0 + dx, s.1 + dy),
             _ => s,
         });
-        // out the top, from home (-50, 0)
+        // out the top, from home
         assert_eq!(sum, (0, -60));
     }
 
@@ -1614,30 +1525,6 @@ mod tests {
         assert!(!saved.contains_key("2"));
     }
 
-    #[derive(Deserialize)]
-    struct DaemonCases {
-        edge_push: Vec<EdgeCase>,
-    }
-
-    #[derive(Deserialize)]
-    struct EdgeCase {
-        name: String,
-        window: Window,
-        screen: Screen,
-        mouse: (i32, i32),
-        expected: (i32, i32),
-    }
-
-    #[test]
-    fn daemon_matches_python() {
-        let path = format!("{}/tests/cases/daemon.json", env!("CARGO_MANIFEST_DIR"));
-        let d: DaemonCases = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        for c in d.edge_push {
-            let got = edge_push(&c.window, c.screen, c.mouse.0, c.mouse.1);
-            assert_eq!(got, c.expected, "{}", c.name);
-        }
-    }
-
     #[test]
     fn edge_stick_waits_for_the_window_to_stop_at_the_edge() {
         let screen = Screen {
@@ -1670,49 +1557,6 @@ mod tests {
         // pulled back: free again
         assert!(!stick.step(&at(1760), screen, [-2, 0]));
         assert_eq!(stick.edge(), [0, 0]);
-    }
-
-    #[test]
-    fn edge_scroll_runs_while_held_against_the_edge() {
-        let screen = Screen {
-            x: 0,
-            y: 0,
-            w: 2560,
-            h: 1440,
-        };
-        let right = Window {
-            x: 1760,
-            y: 300,
-            w: 800,
-            h: 600,
-            ..Window::default()
-        };
-        let mut edge = EdgeScroll::default();
-        assert_eq!(
-            edge.step(&right, screen, [0, 0], 0.1),
-            (0, 0),
-            "not pushed yet"
-        );
-        let (first, _) = edge.step(&right, screen, [5, 0], 0.1);
-        assert!(first < 0, "the canvas goes left");
-        let (later, _) = edge.step(&right, screen, [0, 0], 0.1);
-        assert!(later < first, "goes on without the mouse, faster");
-        assert_eq!(
-            edge.step(&right, screen, [-3, 0], 0.1),
-            (0, 0),
-            "pulled away"
-        );
-        edge.step(&right, screen, [5, 0], 0.1);
-        let middle = Window {
-            x: 900,
-            ..right.clone()
-        };
-        assert_eq!(
-            edge.step(&middle, screen, [0, 0], 0.1),
-            (0, 0),
-            "off the edge"
-        );
-        assert!(!edge.active());
     }
 
     #[test]
