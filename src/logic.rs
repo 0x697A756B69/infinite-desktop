@@ -702,7 +702,7 @@ impl Glide {
 }
 
 /// How far a dropped window goes, at most, to snap to a neighbour.
-const MAGNET: i32 = 100;
+const MAGNET: i32 = 30;
 /// How far apart two parallel edges of neighbours may be, at most, to align.
 const ALIGN: i32 = 24;
 
@@ -710,7 +710,7 @@ const ALIGN: i32 = 24;
 /// its workspace facing it within `MAGNET` pixels, each axis apart, or over
 /// it, however far; then, on the other axis, when it did not snap there,
 /// aligns it with that neighbour's nearest parallel edge within `ALIGN`
-/// pixels, or however far when both are the same size there.
+/// pixels, or `MAGNET` when both are the same size there.
 pub fn magnet(w: &Window, others: &[Window], gap: i32) -> Option<Action> {
     let near = |o: &&Window| {
         o.id != w.id && o.floating && o.workspace == w.workspace && !o.fullscreen && !o.minimized
@@ -754,8 +754,8 @@ pub fn magnet(w: &Window, others: &[Window], gap: i32) -> Option<Action> {
         let (ws, wl) = span(w, axis);
         let (os, ol) = span(&others[i], axis);
         let mut moves = [(os - ws, i), (os + ol - ws - wl, i)].into_iter();
-        // the same size: lined up, however far, while side by side
-        let reach = if ol == wl { i32::MAX } else { ALIGN };
+        // the same size: lined up from a little further
+        let reach = if ol == wl { MAGNET } else { ALIGN };
         nearest(&mut moves, reach).map_or(0, |(d, _)| d)
     };
     // over a neighbour, it snaps on both axes: only the shorter way out
@@ -1191,14 +1191,19 @@ mod tests {
     #[test]
     fn magnet_lines_up_windows_of_the_same_size() {
         let o = win("o", 0, 0, 400, 300);
-        // same height: lined up however far apart, while side by side
+        // same height, tops 25 px apart: lined up
+        assert_eq!(
+            magnet_moves(&win("a", 440, 25, 200, 300), &o),
+            Some((-10, -25))
+        );
+        // same height, further off: left as is
         assert_eq!(
             magnet_moves(&win("a", 440, 80, 200, 300), &o),
-            Some((-10, -80))
+            Some((-10, 0))
         );
-        // another height: only near edges align
+        // another height: only edges within 24 px align
         assert_eq!(
-            magnet_moves(&win("a", 440, 60, 200, 200), &o),
+            magnet_moves(&win("a", 440, 25, 200, 200), &o),
             Some((-10, 0))
         );
     }
