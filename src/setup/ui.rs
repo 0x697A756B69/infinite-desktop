@@ -1,9 +1,8 @@
-//! How setup looks in a terminal: colours, a ✓ line per answer, the keys
-//! held drawn as they change. Plain text when the output is no terminal or
-//! NO_COLOR is set.
+//! How setup looks in a terminal: colours and a ✓ line per step. Plain text
+//! when the output is no terminal or NO_COLOR is set.
 
 use std::env;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -36,10 +35,6 @@ pub fn yellow(text: &str) -> String {
     paint("33", text)
 }
 
-pub fn cyan(text: &str) -> String {
-    paint("1;36", text)
-}
-
 pub fn header(compositor: &str) {
     println!();
     println!(
@@ -48,35 +43,6 @@ pub fn header(compositor: &str) {
         dim(&format!("· {compositor}"))
     );
     println!("  {}", dim(&"─".repeat(44)));
-}
-
-/// The question being asked, on a line of its own.
-pub fn question(name: &str, what: &str, shown: &str) {
-    println!("  {} {}  {}  {}", cyan("▸"), cyan(name), what, dim(shown));
-}
-
-/// Redraws the line under the question.
-pub fn live(text: &str) {
-    if styled() {
-        print!("\r\x1b[2K    {text}");
-        let _ = io::stdout().flush();
-    }
-}
-
-/// Erases the current line and the `above` lines over it.
-pub fn erase(above: usize) {
-    if styled() {
-        print!("\r\x1b[2K{}", "\x1b[1A\x1b[2K".repeat(above));
-        let _ = io::stdout().flush();
-    }
-}
-
-/// The answer to a question: its value, or off.
-pub fn done(name: &str, value: Option<&str>) {
-    match value {
-        Some(value) => println!("  {} {name:<11} {}", green("✓"), bold(value)),
-        None => println!("  {} {name:<11} {}", dim("·"), dim("off")),
-    }
 }
 
 pub fn ok(text: &str) {

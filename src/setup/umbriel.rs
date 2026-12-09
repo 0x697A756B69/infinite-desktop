@@ -1,8 +1,7 @@
 //! Umbriel: `config.toml` includes our file in `[include.optional]`. Umbriel
 //! applies the including file last, so the user's own keys win.
 
-use super::keys::{self, Combo};
-use super::{with_includes, Target};
+use super::Target;
 
 pub const TARGET: Target = Target {
     name: "umbriel",
@@ -12,23 +11,21 @@ pub const TARGET: Target = Target {
     include: "[include.optional]\nfiles = [\"infinite-desktop.toml\"]",
     at_top: false,
     render,
-    bound: |main| Some(parse(&with_includes(main, included))),
-    duplicate: "Umbriel keeps the one in your config, not ours",
     insert: Some(insert),
     warn: Some(warn),
     reload: "Umbriel reloads its config by itself.",
 };
 
-fn render(exe: &str, binds: &[(Combo, String)]) -> String {
+fn render(exe: &str) -> String {
     let exe = super::sh(exe);
     // TOML strings, escaped as Rust escapes them
     let mut out = format!(
         "[general]\nautostart = [{:?}]\n\n[keybinds]\n",
         format!("{exe} daemon")
     );
-    for (combo, command) in binds {
+    for (key, command) in super::BINDS {
         let spawn = format!("spawn {exe} {command}");
-        out += &format!("\"{}\" = {spawn:?}\n", combo.plus());
+        out += &format!("# \"Super+{}\" = {spawn:?}\n", super::capital(key));
     }
     out
 }
@@ -80,55 +77,15 @@ fn warn(main: &str, exe: &str) -> Option<String> {
     })
 }
 
-/// Every TOML file a line names, as the include lists do.
-fn included(line: &str) -> Vec<String> {
-    if line.trim_start().starts_with('#') {
-        return Vec::new();
-    }
-    line.split('"')
-        .skip(1)
-        .step_by(2)
-        .filter(|s| s.ends_with(".toml"))
-        .map(String::from)
-        .collect()
-}
-
-/// The quoted keys of `[keybinds]`.
-fn parse(lines: &[String]) -> Vec<Combo> {
-    let mut in_keybinds = false;
-    let mut out = Vec::new();
-    for line in lines {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_keybinds = line.split('#').next().unwrap_or_default().trim() == "[keybinds]";
-        } else if let Some(rest) = line.strip_prefix('"').filter(|_| in_keybinds) {
-            out.extend(rest.split('"').next().and_then(keys::bound_plus));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::keys::{SHIFT, SUPER};
 
     #[test]
-    fn reads_the_keybinds_table() {
-        let text = "[general]\n\"Mod+X\" = 1\n[keybinds]\n\"Mod+Return\" = \"spawn kitty\"\n\
-                    # \"Mod+Q\" = \"window-close\"\n\"Mod+Shift+Left\" = { action = \"x\" }\n[input]\n";
-        let lines: Vec<String> = text.lines().map(String::from).collect();
-        assert_eq!(
-            parse(&lines),
-            [
-                keys::bound(SUPER, "Return"),
-                keys::bound(SUPER | SHIFT, "Left")
-            ]
-        );
-        assert_eq!(
-            included("files = [\"a.toml\", \"~/b.toml\"]"),
-            ["a.toml", "~/b.toml"]
-        );
+    fn writes_the_daemon_and_the_keys_commented_out() {
+        let text = render("/bin/i");
+        assert!(text.starts_with("[general]\nautostart = [\"/bin/i daemon\"]\n\n[keybinds]\n"));
+        assert!(text.contains("\n# \"Super+D\" = \"spawn /bin/i toggle\"\n"));
     }
 
     #[test]

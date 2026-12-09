@@ -13,7 +13,7 @@ use std::process::ExitCode;
 const USAGE: &str = "usage: infinite-desktop daemon [speed]
        infinite-desktop navigate <left|right|up|down>
        infinite-desktop toggle|spread
-       infinite-desktop setup [--compositor NAME] [--remove] [--force] [--type]";
+       infinite-desktop setup [--compositor NAME] [--remove] [--force]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -45,7 +45,18 @@ On mango: mango puts back on the edge of the screens a floating window that leav
 
 ## Setup on other distributions
 
-Run `infinite-desktop setup` from your session. It finds the compositor (Hyprland, niri, mango or Umbriel; `--compositor <name>` forces one), then asks for each function's keys: you press them (hold the modifiers and press an arrow or the key; for the pan, hold the modifiers and let go). Setup reads the keyboards as the daemon does, grabbed meanwhile so that neither the compositor nor the terminal acts on them, and names the keys with the compositor's layout. Enter leaves a function off, Backspace turns it off, Escape stops; with `--type`, or when the keyboards cannot be read, you type the keys instead, as `Super+Shift` or `Super+D`. When your config already binds a key, it says what the compositor does with the two and lets you pick another key, keep it anyway or leave the function off. It writes the daemon's startup line and the keys to a file of its own (`~/.config/hypr/infinite-desktop.lua`, `niri/infinite-desktop.kdl`, `mango/infinite-desktop.conf` or `umbriel/infinite-desktop.toml`) and the pan keys to `config.json`, then adds one include line, marked by a comment, to your config. Your config is not otherwise touched. Run it again to change the keys (Enter keeps the one shown); `infinite-desktop setup --remove` deletes the file and the include line. On Umbriel, an `autostart` list in your `config.toml` replaces the one in the included file: setup tells you to add the daemon to it. On NixOS, setup stops: use the Home Manager module below.
+Run `infinite-desktop setup` from your session. It asks nothing: it finds the compositor (Hyprland, niri, mango or Umbriel; `--compositor <name>` forces one) and writes a file of its own (`~/.config/hypr/infinite-desktop.lua`, `niri/infinite-desktop.kdl`, `mango/infinite-desktop.conf` or `umbriel/infinite-desktop.toml`) with the daemon's startup line and the keys, commented out. It then adds one include line, marked by a comment, to your config, and writes the pan keys (Super+Alt) to `~/.config/infinite-desktop/config.json` if that file does not exist yet. Your config is not otherwise touched.
+
+The keys are off at first, so that none clashes with your rice. Open the file in any editor, remove the comment mark in front of a line to turn its key on, and change the key if you like; the compositor checks nothing, so pick keys your config does not use. The lines, for `toggle` on Super+D:
+
+| Compositor | Comment mark | Line |
+|---|---|---|
+| Hyprland | `-- ` | `hl.bind("SUPER + d", hl.dsp.exec_cmd("… toggle"))` |
+| niri | `// ` | `Super+D { spawn "…" "toggle"; }` |
+| mango | `# ` | `bind=SUPER,d,spawn,… toggle` |
+| Umbriel | `# ` | `"Super+D" = "spawn … toggle"` |
+
+`navigate` has one line per arrow, `spread` is on Super+G. Reload the compositor's config afterwards (niri and Umbriel do it by themselves). The pan keys are changed in `config.json`, see Configuration. Running `setup` again keeps both files as they are and only puts the include line back (if the program has moved, fix its path in the file, or run `setup --remove` then `setup`); `infinite-desktop setup --remove` deletes our file and the include line, and leaves `config.json`. On Umbriel, an `autostart` list in your `config.toml` replaces the one in the included file: setup tells you to add the daemon to it. On NixOS, setup stops: use the Home Manager module below.
 
 ## Setup with Home Manager
 
@@ -159,7 +170,7 @@ Each part of infinite-desktop keeps a log in `~/.local/state/infinite-desktop/` 
 
 - `daemon.log`: the daemon, written anew each time it starts: the compositor it found, its settings, the keyboards and mice it reads, and every error.
 - `commands.log`: one line per command (`navigate`, `toggle`…) and how it ended; past 256 KiB its older half goes.
-- `setup.log`: the last `setup`: the keymap, the keyboards grabbed, each key read and each answer.
+- `setup.log`: the last `setup` and what it could not do.
 
 When something does not work, attach these files to the issue, with the compositor and its version.
 
