@@ -1,178 +1,149 @@
 # infinite-desktop
 
-An infinite 2D canvas of floating windows for the Umbriel, Hyprland (0.57 or later), niri (from git, patched) and mango (0.18 or later, patched) Wayland compositors. Instead of switching workspaces, you pan around one big desktop. The compositor is found by itself: Hyprland when `HYPRLAND_INSTANCE_SIGNATURE` is set, then niri when `NIRI_SOCKET` is set, then mango when `MANGO_INSTANCE_SIGNATURE` is set, Umbriel otherwise.
+**One big desktop instead of workspaces.** Your floating windows live on an infinite 2D canvas: hold two keys and move the mouse to pan around it, scroll to zoom out and see everything at once.
 
-It is a Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodscommits/hyprland-infinitie-desktop-v2), originally written in Python for Hyprland.
+Works on **Hyprland** (0.57+), **niri** and **mango** (patched builds provided by the flake) and **Umbriel**. The running compositor is detected on its own.
 
-## What it does
+https://github.com/user-attachments/assets/8d316cc2-74d7-48ac-a9f2-d14f8dc0cf6d
 
-A small daemon watches your keyboards and mice and moves the floating windows of the active workspace:
+## What you can do
 
-- **Super+Alt + mouse**: pan the whole canvas. The canvas follows the mouse pixel for pixel and stops when it stops; let go of the keys while the mouse still moves and it glides on, slowing down. While panning, the mouse belongs to the daemon, so the compositor sees no clicks or motion. Fullscreen and maximized windows stay put.
-- **Super+Alt + wheel**: zoom out to see more of the canvas: the first notch fits every window on screen, each further notch goes a step further or closer, down to 1/16. Each window is shown as a snapshot, scaled by the compositor around the screen center, over your wallpaper (the real windows hide meanwhile); panning still works, faster the further out you are. Press the mouse button on a snapshot to take that window along while the rest of the canvas pans, and let go to drop it there; the windows it covers move aside as on the canvas. Letting go of the keys zooms back in where you panned to.
-- **New windows on a canvas**: when every window of a workspace floats, an app that opens there tiled is floated onto a free spot of the canvas, and the canvas glides to bring it to the middle of the screen. Dialogs and fullscreen windows are left alone.
-- **Super+click drag**: the compositor moves the window. Pushed against a screen edge, where the compositor stops it, the view zooms out (not on Hyprland): the window follows the mouse over the zoomed-out canvas, pushing further or the wheel zooms out more, and letting go drops it there and zooms back in. Floating windows the dragged one covers slide aside on the shortest way, `gap` pixels from it, and push those they meet in turn; each one slides back home once its spot is free, and stays aside if it is still taken when you let go. Dropped within 30 pixels of another floating window beside it, or over it however far, it snaps 5 pixels from it, and lines up with its nearest parallel edge when that is within 24 pixels, or 30 pixels when both windows are the same size along that edge. It never snaps onto a third window: it takes the next nearest snap instead, or stays where you dropped it.
-
-The rest are one-shot commands, meant to be bound to keys:
-
-| Command | Effect |
+| Keys | What happens |
 |---|---|
-| `navigate <dir>` | Focus the nearest window in that direction and pan it to the center |
-| `toggle` | Tile the workspace the way its canvas stands: columns left to right, windows above one another in the same column, each column as wide as its widest window (windows already tiled go at the end); or put the windows back where they were on the canvas (windows tiled since go on free spots) |
-| `spread` | Float every window of the workspace and scatter them in a loose random cloud around the focused one, which goes to the center: each window heads off in a random direction and stops at the first free spot, between `gap` and twice `gap` pixels from the others |
+| **Super+Alt + mouse** | Pan the canvas. Let go while moving and it glides on. |
+| **Super+Alt + wheel** | Zoom out to see every window, down to 1/16. Grab a window there to move it. |
+| **Super + drag** | Move a window. Windows in the way slide aside, and it snaps next to its neighbours. |
+| **Mod + arrows** | Jump to the nearest window in that direction. |
+| **Mod+D** | Tile the canvas into columns, and back. |
+| **Mod+G** | Scatter all windows in a loose cloud around the focused one. |
 
-`<dir>` is `left`, `right`, `up` or `down`.
+New apps that open on a canvas land on a free spot and the view glides to them.
+
+<details>
+<summary><b>More detail on each gesture</b></summary>
+
+- **Pan**: the canvas follows the mouse pixel for pixel. While panning, the compositor sees no clicks or motion. Fullscreen and maximized windows stay put.
+- **Zoom out**: the first notch fits every window on screen, each further notch goes a step further or closer. Windows are shown as snapshots over your wallpaper; panning still works, faster the further out you are. Press on a snapshot to carry that window while the rest pans. Letting go of the keys zooms back in where you panned to.
+- **Drag**: pushed against a screen edge, the view zooms out (not on Hyprland) so you can carry the window further. Covered windows slide aside by `gap` pixels and slide back once their spot is free. Dropped within 30 px of a neighbour (or over it), the window snaps 5 px from it and lines up with its nearest edge.
+- **`toggle`**: columns left to right, windows above one another in the same column; running it again puts every window back where it was on the canvas.
+- **`spread`**: the focused window goes to the center, the others head off in random directions and stop at the first free spot.
+
+</details>
 
 ## Install
 
-With Nix:
+Build it with `cargo build --release` (or `nix build`). Your user must be in the `input` group: the daemon reads `/dev/input/event*` and opens `/dev/uinput`.
+
+Then, from your session:
 
 ```sh
-nix build
+infinite-desktop setup
 ```
 
-or use the flake's `packages.default` from your system configuration. Without Nix, `cargo build --release` works too.
+It asks nothing. It writes a small file next to your compositor config with the daemon's startup line and the keys **commented out**, so nothing clashes with your rice. Open it, uncomment the keys you want, reload. `setup --remove` undoes everything.
 
-The daemon reads `/dev/input/event*` directly, so your user must be in the `input` group. It also opens `/dev/uinput` for a virtual mouse (Super+drag at the edge), which many distributions keep for root: `setup` says how to give it to the `input` group, and on NixOS `hardware.uinput.enable = true;` gives it to the `uinput` group, which your user then joins.
+<details>
+<summary><b>Compositor notes</b> (patches, quirks)</summary>
 
-On Umbriel: Umbriel keeps at least a quarter of every floating window on screen, which stops the canvas at its edges. Build Umbriel with a patch that lifts that limit (the author's is `floating-offscreen.patch` in their NixOS configuration).
+- **Hyprland**: nothing to patch. If you use `ecosystem.enforce_permissions`, allow screencopy: `hl.permission("<path>/infinite-desktop", "screencopy", "allow")`.
+- **niri**: needs niri from git with a patch, provided as `packages.niri`. When you zoom out, windows briefly move to a workspace named `infinite-desktop`.
+- **mango**: needs a patch, provided as `packages.mango`. Panning turns mango's animations off and back on, and runs at 60 fps since mango does not report the refresh rate.
+- **Umbriel**: build it with a patch that lets floating windows leave the screen. If your `config.toml` has its own `autostart` list, add the daemon to it.
 
-On Hyprland: nothing to patch, floating windows may leave the screen. Hyprland only captures windows that are on screen, so when you zoom out the daemon briefly covers the screen with a still of itself and brings the other windows in to capture them, then puts them back. If you set `ecosystem.enforce_permissions`, allow it: `hl.permission("<path to>/infinite-desktop", "screencopy", "allow")`. When you tile with `toggle`, the workspace switches to the scrolling layout, as on Umbriel.
+</details>
 
-On niri: you need niri from git with a patch, both provided by this flake as `packages.niri`. Released niri (26.04) cannot capture a single window, and it keeps floating windows on screen and moves them when the screen's free area changes; the patch lets them leave the screen and keeps their positions fixed. On NixOS: `programs.niri.package = infinite-desktop.packages.${system}.niri;`. When you zoom out, the floating windows go briefly to a workspace named `infinite-desktop`, so you may see it appear in your bar; if the daemon dies meanwhile, it brings them back when it starts again.
+<details>
+<summary><b>Setup by hand</b></summary>
 
-On mango: mango puts back on the edge of the screens a floating window that leaves them entirely, so this flake provides it with a patch as `packages.mango`, which lets a window moved by command leave them (one dragged with the mouse still stays in reach) and keeps a config reload from bringing them back (the daemon turns animations off and on through it). On NixOS: `programs.mango.package = infinite-desktop.packages.${system}.mango;`. `toggle` switches the tag to mango's scroller layout, as on Umbriel, each column as wide as it was on the canvas in proportion (of the screen less mango's default struts and gaps), the windows that overlapped stacked in one column. mango centres a window that floats again and forgets its size: going back to the canvas, the daemon gives each window its size and place again, or the place and size it had tiled when the canvas kept none. The zoomed-out view hides the floating windows on mango's special tag (tag 0) and brings them back after, or when the daemon starts again if it died meanwhile; a floating window you put on the special tag yourself comes back with them. mango does not tell the refresh rate, so the pan runs at 60 frames a second. While it pans, the daemon turns mango's animations off, then back to the `animations` and `layer_animations` lines of `~/.config/mango/config.conf` (mango's defaults without them; a `config.toml` or a sourced file is not read).
+Start `infinite-desktop daemon` with your session (optional argument: pan speed, e.g. `1.6`), then bind:
 
-## Setup on other distributions
+| Keys | Command |
+|---|---|
+| Mod+arrows | `infinite-desktop navigate left\|right\|up\|down` |
+| Mod+D | `infinite-desktop toggle` |
+| Mod+G | `infinite-desktop spread` |
 
-Run `infinite-desktop setup` from your session. It asks nothing: it finds the compositor (Hyprland, niri, mango or Umbriel; `--compositor <name>` forces one) and writes a file of its own (`~/.config/hypr/infinite-desktop.lua`, `niri/infinite-desktop.kdl`, `mango/infinite-desktop.conf` or `umbriel/infinite-desktop.toml`) with the daemon's startup line and the keys, commented out. It then adds one include line, marked by a comment, to your config, and writes the pan keys (Super+Alt) to `~/.config/infinite-desktop/config.json` if that file does not exist yet. Your config is not otherwise touched.
+</details>
 
-The keys are off at first, so that none clashes with your rice. Open the file in any editor, remove the comment mark in front of a line to turn its key on, and change the key if you like; the compositor checks nothing, so pick keys your config does not use. The lines, for `toggle` on Super+D:
+<details>
+<summary><b>NixOS / Home Manager</b></summary>
 
-| Compositor | Comment mark | Line |
-|---|---|---|
-| Hyprland | `-- ` | `hl.bind("SUPER + d", hl.dsp.exec_cmd("… toggle"))` |
-| niri | `// ` | `Super+D { spawn "…" "toggle"; }` |
-| mango | `# ` | `bind=SUPER,d,spawn,… toggle` |
-| Umbriel | `# ` | `"Super+D" = "spawn … toggle"` |
-
-`navigate` has one line per arrow, `spread` is on Super+G. Reload the compositor's config afterwards (niri and Umbriel do it by themselves). The pan keys are changed in `config.json`, see Configuration. Running `setup` again keeps both files as they are and only puts the include line back (if the program has moved, fix its path in the file, or run `setup --remove` then `setup`); `infinite-desktop setup --remove` deletes our file and the include line, and leaves `config.json`. On Umbriel, an `autostart` list in your `config.toml` replaces the one in the included file: setup tells you to add the daemon to it. On NixOS, setup stops: use the Home Manager module below.
-
-## Setup with Home Manager
-
-The flake has a Home Manager module. With Umbriel, import it next to Umbriel's own module:
+On NixOS, `setup` stops and points here. Set `hardware.uinput.enable = true;` and add your user to `input` and `uinput`. For niri or mango, use the patched package: `programs.niri.package = infinite-desktop.packages.${system}.niri;` (same for `mango`).
 
 ```nix
 imports = [ inputs.infinite-desktop.homeModules.default ];
 
 programs.infinite-desktop = {
   enable = true;
-  settings.speed = 1.6;        # written to config.json, see Configuration
+  compositor = "hyprland";      # or "niri", "mango"; Umbriel by default
+  settings.speed = 1.6;         # written to config.json
+  keybinds.modifier = "Alt";    # optional, replaces Mod everywhere
+  # keybinds.toggle = "Mod+T";  keybinds.spread = null;  keybinds.directions = ["h" "l" "k" "j"];
 };
 ```
 
-It starts the daemon with Umbriel and binds the keys below. Set `keybinds.enable = false` to bind them yourself.
+The module writes the daemon and keys to a file your compositor config must load:
 
-The keys are options too. `keybinds.modifier` replaces Mod everywhere; `navigate` takes the modifiers for its arrows; `toggle` and `spread` take a whole key combination; `null` leaves a command unbound. Mod in these values follows `modifier`:
+| Compositor | Line to add | Where |
+|---|---|---|
+| Hyprland | `require("infinite-desktop")` | `hyprland.lua` |
+| niri | `include optional=true "infinite-desktop.kdl"` | **last** line of `config.kdl` |
+| mango | `source=~/.config/mango/infinite-desktop.conf` | **first** line of the config |
 
-```nix
-# everything on Alt, for example when Hyprland already uses Super+arrows
-programs.infinite-desktop.keybinds.modifier = "Alt";
+`keybinds.enable = false` lets you bind the keys yourself.
 
-# or only move what clashes
-programs.infinite-desktop.keybinds = {
-  toggle = "Mod+T";
-  spread = null;
-};
-```
+</details>
 
-On a keyboard without arrows, `keybinds.directions` replaces them, in the order left, right, up, down: `directions = ["h" "l" "k" "j"];` as in vim.
+## Tested with
 
-With Hyprland, add `compositor = "hyprland";`: the module then writes `~/.config/hypr/infinite-desktop.lua` (the daemon at start and the keys), which you load from your `hyprland.lua`:
-
-```lua
-require("infinite-desktop")
-```
-
-With niri, add `compositor = "niri";`: the module writes `~/.config/niri/infinite-desktop.kdl` (the daemon at start and the keys). End your `config.kdl` with:
-
-```kdl
-include optional=true "infinite-desktop.kdl"
-```
-
-It has to be the last line: includes apply in order, so the daemon's animation settings win over yours, and a key you already bound is replaced by ours. With niri-flake, `programs.niri.settings` has no way to add this line: write the config as a string in `programs.niri.config`, ending with it.
-
-With mango, add `compositor = "mango";`: the module writes `~/.config/mango/infinite-desktop.conf` (the daemon at start and the keys). Start your mango config with:
-
-```
-source=~/.config/mango/infinite-desktop.conf
-```
-
-It has to come first: mango keeps the first binding of a key, so a key you already bound is replaced by ours (`mango -p` warns of the conflict). mango's own Home Manager module adds `extraConfig` after `settings`: put the line at the top of a config written as a string in `settings`.
-
-## Setup by hand
-
-Start the daemon with your session, for example from Umbriel's autostart, Hyprland's `hyprland.start` event niri's `spawn-at-startup` or mango's `exec_once`. The optional argument is the pan speed:
-
-```sh
-infinite-desktop daemon 1.6
-```
-
-Then bind the commands in your compositor:
-
-| Keys | Command |
+| Rice | Compositor |
 |---|---|
-| Mod+arrows | `infinite-desktop navigate <dir>` |
-| Mod+D | `infinite-desktop toggle` |
-| Mod+G | `infinite-desktop spread` |
+| [Noctalia](https://github.com/noctalia-dev/noctalia-shell) (the author's daily setup) | Umbriel |
+| [caelestia](https://github.com/caelestia-dots/shell), [end-4](https://github.com/end-4/dots-hyprland) | Hyprland |
+| [DankMaterialShell](https://github.com/AvengeMedia/DankMaterialShell) | niri |
+| [mango-config](https://github.com/DreamMaoMao/mango-config) | mango |
 
-For example `"Mod+Left" = "spawn infinite-desktop navigate left";` in Umbriel's keybinds, `hl.bind("SUPER + left", hl.dsp.exec_cmd("infinite-desktop navigate left"))` in `hyprland.lua`, `Mod+Left { spawn "infinite-desktop" "navigate" "left"; }` in niri's `binds` or `bind=SUPER,Left,spawn,infinite-desktop navigate left` in mango's.
+Install notes and key clashes for each: [RICES.md](RICES.md) (in French).
 
 ## Configuration
 
-Everything is optional. `~/.config/infinite-desktop/config.json` (or under `$XDG_CONFIG_HOME`):
+Optional, in `~/.config/infinite-desktop/config.json`:
 
 ```json
-{
-  "speed": 1.6,
-  "gap": 30,
-  "pan": ["super", "alt"]
-}
+{ "speed": 1.6, "gap": 30, "pan": ["super", "alt"] }
 ```
 
-- `speed`: pan speed, used when the daemon gets no argument. Default `1.0`.
-- `gap`: smallest space between windows laid out by `spread`, `toggle` and new windows on a canvas, kept by the windows a drag moves aside, from 0 to 1000; each window gets up to twice that. Default `30`.
-- `pan`: keys held together to pan (let go while moving, the canvas glides on and slows down), among `super`, `alt`, `ctrl` and `shift`. It needs at least one key besides `super`, since Super alone is the drag; `[]` turns the pan off. Default `["super", "alt"]`.
+| Key | Meaning | Default |
+|---|---|---|
+| `speed` | Pan speed | `1.0` |
+| `gap` | Space kept between windows (0–1000) | `30` |
+| `pan` | Keys held to pan, among `super`, `alt`, `ctrl`, `shift`; `[]` turns it off | `["super", "alt"]` |
 
-An unknown key or a bad value is reported with the file name, and the command stops.
+To invert the pan, write `inverse` to `$XDG_RUNTIME_DIR/infinite-desktop-state`.
 
-To invert the pan direction, write `inverse` to `$XDG_RUNTIME_DIR/infinite-desktop-state`. It is read at the start of each pan.
+## Something went wrong?
 
-## How it stays light
+Logs are in `~/.local/state/infinite-desktop/`: `daemon.log`, `commands.log`, `setup.log`. Attach them to the issue with your compositor and its version.
 
-At rest the daemon does nothing: it sleeps until an input event arrives, and notices new devices through `inotify` rather than polling. It only talks to Umbriel during a gesture, over its socket. While panning it runs one step per screen refresh and turns off Umbriel's window-move animation, then gives it back.
+<details>
+<summary><b>For developers</b></summary>
 
-## Development
+A Rust port of [hyprland-infinitie-desktop-v2](https://github.com/sarodscommits/hyprland-infinitie-desktop-v2) (Python, Hyprland only).
+
+![Architecture](docs/architecture.svg)
+
+Source: [`docs/architecture.puml`](docs/architecture.puml), rendered with `nix run nixpkgs#plantuml -- -tsvg docs/architecture.puml`.
+
+- `main` dispatches to the `daemon` (long-running), the one-shot `commands` or `setup`.
+- `logic` is pure and tested against cases captured from the original Python (`tests/cases/*.json`, regenerated by `tests/capture.py`).
+- At rest the daemon sleeps on input events and `inotify`; it only talks to the compositor during a gesture.
 
 ```sh
 nix develop
 cargo test
-python3 tests/capture.py   # regenerate tests/cases/*.json from the original Python
 ```
 
-`capture.py` expects a checkout of the original project's `scripts/` in `~/Projets/infinitie-desktop-python/repo/scripts`.
-
-The tests in `tests/cases/` are captured from the original scripts, so the port is checked against what they actually did.
-
-## Something went wrong
-
-Each part of infinite-desktop keeps a log in `~/.local/state/infinite-desktop/` (`$XDG_STATE_HOME` when set), with the time in UTC and the version on its first line:
-
-- `daemon.log`: the daemon, written anew each time it starts: the compositor it found, its settings, the keyboards and mice it reads, and every error.
-- `commands.log`: one line per command (`navigate`, `toggle`…) and how it ended; past 256 KiB its older half goes.
-- `setup.log`: the last `setup` and what it could not do.
-
-When something does not work, attach these files to the issue, with the compositor and its version.
+</details>
 
 ## License
 

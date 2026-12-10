@@ -1,0 +1,100 @@
+@startuml architecture
+' Component diagram of infinite-desktop. Render: plantuml -tsvg docs/architecture.puml
+title infinite-desktop — components
+
+skinparam componentStyle uml2
+skinparam shadowing false
+skinparam linetype ortho
+skinparam defaultFontName sans-serif
+skinparam packageStyle rectangle
+left to right direction
+
+actor User
+node "Linux" as linux {
+  artifact "/dev/input/event*" as devinput
+  artifact "~~/.config/infinite-desktop" as cfgfile
+  artifact "$XDG_STATE_HOME/infinite-desktop/*.log" as logfiles
+}
+
+package "infinite-desktop (binary)" {
+  component "main" as main <<entry>>
+
+  package "runtime" {
+    component "daemon" as daemon <<long-running>>
+    component "commands" as commands <<navigate / toggle / spread>>
+    component "overlay" as overlay <<zoomed-out view>>
+    component "input" as input <<evdev + inotify>>
+  }
+
+  component "logic" as logic <<pure, tested>>
+  component "config" as config
+  component "log" as log
+
+  package "compositor" {
+    interface "Compositor" as ICompositor
+    component "mod" as cmod <<detects the running one>>
+    component "umbriel" as umbriel
+    component "hyprland" as hyprland
+    component "niri" as niri
+    component "mango" as mango
+  }
+
+  package "setup" {
+    component "mod" as setupmod <<writes include file>>
+    component "ui" as ui
+    component "targets\n(umbriel, hyprland,\nniri, mango)" as targets
+  }
+}
+
+node "Wayland compositor" as wm {
+  interface "IPC socket" as ipc
+  interface "Wayland protocols\n(layer-shell, viewporter,\nimage-copy-capture)" as wl
+  artifact "compositor config" as wmconf
+}
+
+component "tests/capture.py" as capture <<Python reference>>
+artifact "tests/cases/*.json" as cases
+
+User --> main : key binding / session start
+main --> daemon
+main --> commands
+main --> setupmod
+main ..> config
+main ..> log
+
+daemon --> input
+daemon --> overlay
+daemon --> logic
+daemon --> ICompositor
+daemon ..> commands : clock_rng
+commands --> logic
+commands --> ICompositor
+overlay --> logic
+overlay --> ICompositor
+overlay --> wl
+
+cmod ..> ICompositor : picks
+umbriel -up-|> ICompositor
+hyprland -up-|> ICompositor
+niri -up-|> ICompositor
+mango -up-|> ICompositor
+umbriel --> ipc
+hyprland --> ipc
+niri --> ipc
+mango --> ipc
+niri ..> config
+
+input --> devinput
+config ..> input : Modifier
+config --> cfgfile
+log --> logfiles
+
+setupmod --> ui
+setupmod --> targets
+setupmod ..> config
+setupmod ..> log
+targets --> wmconf
+
+capture --> cases : records
+logic ..> cases : replayed in tests
+@enduml
