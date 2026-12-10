@@ -103,7 +103,7 @@ The module writes the daemon and keys to a file your compositor config must load
 | [DankMaterialShell](https://github.com/AvengeMedia/DankMaterialShell) | niri |
 | [mango-config](https://github.com/DreamMaoMao/mango-config) | mango |
 
-Install notes and key clashes for each: [RICES.md](RICES.md) (in French).
+Key clashes, fixes and Nix install notes for each: [RICES.md](RICES.md).
 
 ## Configuration
 
